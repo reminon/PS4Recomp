@@ -52,6 +52,7 @@
 #define DLOG(...) fprintf(stderr, "[gnm-vk] " __VA_ARGS__)
 
 namespace ps4draw {
+extern std::atomic<uint64_t> g_vk_skipped_work; // ps4_gnm_vk.cpp
 namespace vkr {
 namespace {
 
@@ -2001,7 +2002,8 @@ void PrintDrawStats() {
             fprintf(stderr, " %s=%llu", kSkipName[i], (unsigned long long)D.skipped[i]);
             any = true;
         }
-    fprintf(stderr, "%s\n", any ? "" : " none");
+    fprintf(stderr, "%s; unimplemented work skipped so far: %llu\n", any ? "" : " none",
+            (unsigned long long)g_vk_skipped_work.load());
     for (int i = 0; i < kProfParts; ++i)
         if (g_prof.calls[i])
             DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,

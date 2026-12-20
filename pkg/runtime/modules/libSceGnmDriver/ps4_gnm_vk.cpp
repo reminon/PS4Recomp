@@ -41,6 +41,9 @@
 #define VKLOG(...) fprintf(stderr, "[gnm-vk] " __VA_ARGS__)
 
 namespace ps4draw {
+// How often unimplemented work (compute dispatches and the like) was skipped; shown with the draw stats.
+std::atomic<uint64_t> g_vk_skipped_work{0};
+
 namespace {
 
 constexpr uint64_t kWaitSliceNs = 50'000'000ull;       // one vkWaitSemaphores call of the completion thread
@@ -219,6 +222,7 @@ void ReleaseGate() {
 }
 
 void NoteSkipOnce(std::atomic<bool>& logged, const char* what) {
+    ++g_vk_skipped_work;
     if (!logged.exchange(true))
         VKLOG("%s is not implemented in the Vulkan renderer yet: the work is skipped (logged once)\n", what);
 }
