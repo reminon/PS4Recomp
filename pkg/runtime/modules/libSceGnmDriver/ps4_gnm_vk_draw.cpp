@@ -640,12 +640,9 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
     if (Target* t = FindColorTarget(img.address)) {
         static int logged_tg;
         if (logged_tg++ < 12)
-            DLOG("sampling 0x%llx %ux%u type %u samples %u fmt %d: target is %ux%u fmt %d -> %s\n", (unsigned long long)img.address, img.width,
-                 img.height, (unsigned)img.type, img.num_samples, (int)VkFromMtlPixelFormat(img.pixel.mtl_format), t->w, t->h, (int)t->fmt,
-                 t->w == img.width && t->h == img.height && img.num_samples == t->samples &&
-                         VkFromMtlPixelFormat(img.pixel.mtl_format) == t->fmt
-                     ? "uses the target"
-                     : "does NOT match (guest memory copy used)");
+            DLOG("sampling 0x%llx %ux%u type %u samples %u fmt %d: target is %ux%u x%u fmt %d\n", (unsigned long long)img.address, img.width,
+                 img.height, (unsigned)img.type, img.num_samples, (int)VkFromMtlPixelFormat(img.pixel.mtl_format), t->w, t->h, t->samples,
+                 (int)t->fmt);
         if (t->w == img.width && t->h == img.height &&
             (img.type == ps4gnm::ImageType::Color2D || img.type == ps4gnm::ImageType::Color2DMsaa) && img.num_samples == t->samples) {
             const VkFormat fmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
@@ -672,6 +669,10 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
                                       comp(img.view_swizzle.b, VK_COMPONENT_SWIZZLE_B), comp(img.view_swizzle.a, VK_COMPONENT_SWIZZLE_A)};
                 VkImageView v = MakeView(t->img, t->fmt, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_COLOR_BIT);
                 it = t->sampled_views.emplace(key, v).first;
+                static int logged_v;
+                if (logged_v++ < 6)
+                    DLOG("view of target 0x%llx (%s order, %u samples) for the shader: %s\n", (unsigned long long)t->addr,
+                         swapped ? "red/blue swapped" : "same", t->samples, v ? "created" : "FAILED");
             }
             if (it != t->sampled_views.end() && it->second) {
                 t->last_use = D.tick;
@@ -1785,7 +1786,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 Target* o = kv.second.get();
                 bool osrgb = false;
                 const ps4gnm::RowFmt orf = RowFmtOf(o->fmt, &osrgb);
-                if (o == t || orf == ps4gnm::RowFmt::Unknown || o->samples != 1 || shown++ >= 6) continue;
+                if (o == t || orf == ps4gnm::RowFmt::Unknown || shown++ >= 6) continue;
                 const uint32_t obpe = ps4gnm::RowFmtBytes(orf);
                 const VkDeviceSize obytes = (VkDeviceSize)o->w * o->h * obpe;
                 if (g_readback.size < obytes) {
@@ -1794,10 +1795,26 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 }
                 VkCommandBuffer c2 = Cmd();
                 EndPass(c2);
+                VkImage rd = o->img;
+                VkImage tmp = VK_NULL_HANDLE;
+                VkDeviceMemory tmpmem = VK_NULL_HANDLE;
+                if (o->samples > 1) {
+                    // a multisampled target is resolved into a temporary image first
+                    if (!CreateImage(VK_IMAGE_TYPE_2D, o->fmt, {o->w, o->h, 1}, 1, 1,
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &tmp, &tmpmem))
+                        continue;
+                    ImgBarrier(c2, tmp, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                    VkImageResolve rr{};
+                    rr.srcSubresource = rr.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    rr.extent = {o->w, o->h, 1};
+                    vkCmdResolveImage(c2, o->img, VK_IMAGE_LAYOUT_GENERAL, tmp, VK_IMAGE_LAYOUT_GENERAL, 1, &rr);
+                    Barrier(c2);
+                    rd = tmp;
+                }
                 VkBufferImageCopy r2{};
                 r2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 r2.imageExtent = {o->w, o->h, 1};
-                vkCmdCopyImageToBuffer(c2, o->img, VK_IMAGE_LAYOUT_GENERAL, g_readback.buf, 1, &r2);
+                vkCmdCopyImageToBuffer(c2, rd, VK_IMAGE_LAYOUT_GENERAL, g_readback.buf, 1, &r2);
                 VkMemoryBarrier mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 mb2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 mb2.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -1814,8 +1831,12 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                         omx = std::max(omx, m);
                     }
                 }
-                DLOG("  target 0x%llx %ux%u fmt %d: %llu pixels not black (brightest %u)\n", (unsigned long long)o->addr, o->w, o->h,
-                     (int)o->fmt, (unsigned long long)onz, (unsigned)omx);
+                if (tmp) {
+                    vkDestroyImage(D.vk->device, tmp, nullptr);
+                    vkFreeMemory(D.vk->device, tmpmem, nullptr);
+                }
+                DLOG("  target 0x%llx %ux%u fmt %d x%u samples: %llu pixels not black (brightest %u)\n", (unsigned long long)o->addr, o->w, o->h,
+                     (int)o->fmt, o->samples, (unsigned long long)onz, (unsigned)omx);
             }
         }
     }
