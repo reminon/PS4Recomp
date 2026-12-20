@@ -20,7 +20,7 @@
 #include "ps4_threading.h"
 #include "ps4_kernel_time.h"
 #include <errno.h>
-#include <mach/mach_time.h>
+#include "ps4_platform.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -191,9 +191,7 @@ static double g_mticks_per_us;
 static uint64_t g_mutex_extra_ticks;
 
 __attribute__((constructor)) static void sync_global_init(void) {
-  mach_timebase_info_data_t tb;
-  mach_timebase_info(&tb);
-  g_mticks_per_us = 1000.0 * tb.denom / tb.numer;
+  g_mticks_per_us = ps4_host_ticks_per_us();
   const char *e = getenv("PS4_MUTEX_LEGACY");
   g_mutex_legacy = e && atoi(e) > 0;
   e = getenv("PS4_MUTEX_STATS");
@@ -235,7 +233,7 @@ static inline MStat *mstat_slot(void) {
   return mstat_slot_slow(t);
 }
 
-static inline uint64_t mstat_now(void) { return g_mstat_detail ? mach_absolute_time() : 0; }
+static inline uint64_t mstat_now(void) { return g_mstat_detail ? ps4_host_ticks() : 0; }
 
 #define MSTAT_ADD(s, f, v) atomic_fetch_add_explicit(&(s)->f, (v), memory_order_relaxed)
 #define GM_ADD(m, f, v) __atomic_store_n(&(m)->f, __atomic_load_n(&(m)->f, __ATOMIC_RELAXED) + (v), __ATOMIC_RELAXED)
@@ -253,9 +251,9 @@ static void mstat_wait(MStat *s, GuestMutex *m, uint64_t dt) {
 // Takes the host lock behind m, counting the time when it is contended.
 static inline void gm_lk_lock(GuestMutex *m, MStat *s) {
   if (__builtin_expect(pthread_mutex_trylock(&m->lk) == 0, 1)) return;
-  const uint64_t t0 = mach_absolute_time();
+  const uint64_t t0 = ps4_host_ticks();
   pthread_mutex_lock(&m->lk);
-  MSTAT_ADD(s, lk, mach_absolute_time() - t0);
+  MSTAT_ADD(s, lk, ps4_host_ticks() - t0);
   MSTAT_ADD(s, lk_cont, 1);
 }
 
@@ -439,16 +437,16 @@ static int gm_acquire_locked(GuestMutex *m, uint64_t me, const struct timespec *
   uint64_t now = t0;
   if (GM_OWNER(m) != 0) {
     MSTAT_ADD(s, contended, 1);
-    if (!t0) t0 = mach_absolute_time();
+    if (!t0) t0 = ps4_host_ticks();
     while (GM_OWNER(m) != 0) {
-      const uint64_t ts = mach_absolute_time();
+      const uint64_t ts = ps4_host_ticks();
       int r = 0;
       atomic_fetch_add_explicit(&m->waiters, 1, memory_order_relaxed);
       if (abs) r = pthread_cond_timedwait(&m->cv, &m->lk, abs);
       else pthread_cond_wait(&m->cv, &m->lk);
       atomic_fetch_sub_explicit(&m->waiters, 1, memory_order_relaxed);
       MSTAT_ADD(s, sleeps, 1);
-      now = mach_absolute_time();
+      now = ps4_host_ticks();
       if (GM_OWNER(m) == 0 && m->rel_t >= ts) {
         MSTAT_ADD(s, wake, now - m->rel_t);
         MSTAT_ADD(s, wakes, 1);
@@ -456,7 +454,7 @@ static int gm_acquire_locked(GuestMutex *m, uint64_t me, const struct timespec *
       if (g_mutex_extra_ticks) {
         pthread_mutex_unlock(&m->lk);
         const uint64_t until = now + g_mutex_extra_ticks;
-        while ((now = mach_absolute_time()) < until) {
+        while ((now = ps4_host_ticks()) < until) {
         }
         gm_lk_lock(m, s);
       }
@@ -465,7 +463,7 @@ static int gm_acquire_locked(GuestMutex *m, uint64_t me, const struct timespec *
         MSTAT_ADD(s, futile, 1);
       }
     }
-    now = mach_absolute_time();
+    now = ps4_host_ticks();
     mstat_wait(s, m, now - t0);
   }
   GM_SET_OWNER(m, me);
@@ -478,7 +476,7 @@ static int gm_unlock_locked(GuestMutex *m, uint64_t me, uint64_t now) {
   if (--m->count == 0) {
     GM_SET_OWNER(m, 0);
     gm_released(m, now);
-    if (atomic_load_explicit(&m->waiters, memory_order_relaxed)) m->rel_t = mach_absolute_time();
+    if (atomic_load_explicit(&m->waiters, memory_order_relaxed)) m->rel_t = ps4_host_ticks();
     pthread_cond_signal(&m->cv);
   }
   return 0;
@@ -498,7 +496,7 @@ static bool gm_spin(GuestMutex *m, uint64_t me, uint64_t until) {
       __asm__ __volatile__("isb" ::: "memory");
       if (GM_OWNER(m) == 0 && gm_cas(m, me, memory_order_acquire)) return true;
     }
-  } while (mach_absolute_time() < until);
+  } while (ps4_host_ticks() < until);
   return false;
 }
 
@@ -510,14 +508,14 @@ static int gm_sleep(GuestMutex *m, uint64_t me, const struct timespec *abs, MSta
   bool got;
   while (!(got = gm_cas(m, me, memory_order_seq_cst))) {
     if (r == ETIMEDOUT) break;
-    const uint64_t ts = mach_absolute_time();
+    const uint64_t ts = ps4_host_ticks();
     if (abs) r = pthread_cond_timedwait(&m->cv, &m->lk, abs);
     else pthread_cond_wait(&m->cv, &m->lk);
     MSTAT_ADD(s, sleeps, 1);
     if (GM_OWNER(m) != 0) {
       MSTAT_ADD(s, futile, 1);
     } else if (m->rel_t >= ts) {
-      MSTAT_ADD(s, wake, mach_absolute_time() - m->rel_t);
+      MSTAT_ADD(s, wake, ps4_host_ticks() - m->rel_t);
       MSTAT_ADD(s, wakes, 1);
     }
   }
@@ -531,7 +529,7 @@ static inline void gm_release(GuestMutex *m) {
   atomic_store_explicit(&m->owner, 0, memory_order_seq_cst);
   if (atomic_load_explicit(&m->waiters, memory_order_seq_cst)) {
     pthread_mutex_lock(&m->lk);
-    m->rel_t = mach_absolute_time();
+    m->rel_t = ps4_host_ticks();
     pthread_cond_signal(&m->cv);
     pthread_mutex_unlock(&m->lk);
   }
@@ -555,13 +553,13 @@ static int gm_lock(GuestMutex *m, uint64_t me, const struct timespec *abs, MStat
     return 0;
   }
   MSTAT_ADD(s, contended, 1);
-  const uint64_t ts = mach_absolute_time();
+  const uint64_t ts = ps4_host_ticks();
   if (g_mutex_spin_ticks && m->protocol == 0 && gm_spin(m, me, ts + g_mutex_spin_ticks)) {
     MSTAT_ADD(s, spun, 1);
   } else if (gm_sleep(m, me, abs, s) == ETIMEDOUT) {
     return ETIMEDOUT;
   }
-  const uint64_t now = mach_absolute_time();
+  const uint64_t now = ps4_host_ticks();
   gm_acquired(m, now);
   mstat_wait(s, m, now - ts);
   return 0;
@@ -706,7 +704,7 @@ static inline GuestMutex *gm_call_begin(GuestContext *ctx, GmCall *c) {
 static inline void gm_call_end(const GmCall *c) {
   if (!g_mstat_detail) return;
   MSTAT_ADD(c->s, lookup, c->t1 - c->t0);
-  MSTAT_ADD(c->s, shim, mach_absolute_time() - c->t0);
+  MSTAT_ADD(c->s, shim, ps4_host_ticks() - c->t0);
 }
 
 int ps4_guest_mutex_lock(GuestContext *ctx, uint64_t addr) {
@@ -1202,7 +1200,7 @@ static int gm_cond_wait(GuestMutex *m, CondNode *cn, uint64_t me, const struct t
   } else {
     atomic_store_explicit(&m->owner, 0, memory_order_seq_cst);
     if (atomic_load_explicit(&m->waiters, memory_order_seq_cst)) {
-      m->rel_t = mach_absolute_time();
+      m->rel_t = ps4_host_ticks();
       pthread_cond_signal(&m->cv);
     }
   }
@@ -1483,7 +1481,7 @@ static int guest_rwlock_read_blocked(const RwlockNode *rw) {
 // shadPS4 PthreadRwlock::Rdlock: abs (CLOCK_REALTIME, NULL waits forever) is only checked when
 // the lock is not free.
 static int guest_rwlock_read(RwlockNode *rw, int try_only, const struct timespec *abs) {
-  int cancel_state = PTHREAD_CANCEL_DISABLE;
+  int cancel_state = PS4_CANCEL_DISABLE;
   int ret = 0;
   pthread_mutex_lock(&rw->mutex);
   if (guest_rwlock_read_blocked(rw)) {
@@ -1496,7 +1494,7 @@ static int guest_rwlock_read(RwlockNode *rw, int try_only, const struct timespec
       return EINVAL;
     }
     // Acquiring a rwlock is not a (host) cancellation point.
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    ps4_setcancelstate(PS4_CANCEL_DISABLE, &cancel_state);
     do {
       const int r = abs ? pthread_cond_timedwait(&rw->available, &rw->mutex, abs)
                         : pthread_cond_wait(&rw->available, &rw->mutex);
@@ -1511,13 +1509,13 @@ static int guest_rwlock_read(RwlockNode *rw, int try_only, const struct timespec
     ++g_rwlock_read_depth;
   }
   pthread_mutex_unlock(&rw->mutex);
-  if (cancel_state == PTHREAD_CANCEL_ENABLE) pthread_setcancelstate(cancel_state, NULL);
+  if (cancel_state == PS4_CANCEL_ENABLE) ps4_setcancelstate(cancel_state, NULL);
   return ret;
 }
 
 static int guest_rwlock_write(RwlockNode *rw, int try_only, const struct timespec *abs) {
   pthread_t self = pthread_self();
-  int cancel_state = PTHREAD_CANCEL_DISABLE;
+  int cancel_state = PS4_CANCEL_DISABLE;
   int ret = 0;
   pthread_mutex_lock(&rw->mutex);
   if (rw->writer || rw->readers) {
@@ -1529,7 +1527,7 @@ static int guest_rwlock_write(RwlockNode *rw, int try_only, const struct timespe
       pthread_mutex_unlock(&rw->mutex);
       return EINVAL;
     }
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    ps4_setcancelstate(PS4_CANCEL_DISABLE, &cancel_state);
     ++rw->waiting_writers;
     while (rw->writer || rw->readers) {
       const int r = abs ? pthread_cond_timedwait(&rw->available, &rw->mutex, abs)
@@ -1544,14 +1542,14 @@ static int guest_rwlock_write(RwlockNode *rw, int try_only, const struct timespe
   }
   if (ret == 0) rw->writer = self;
   pthread_mutex_unlock(&rw->mutex);
-  if (cancel_state == PTHREAD_CANCEL_ENABLE) pthread_setcancelstate(cancel_state, NULL);
+  if (cancel_state == PS4_CANCEL_ENABLE) ps4_setcancelstate(cancel_state, NULL);
   return ret;
 }
 
 static int guest_rwlock_unlock(RwlockNode *rw) {
   pthread_mutex_lock(&rw->mutex);
   if (rw->writer && pthread_equal(rw->writer, pthread_self())) {
-    rw->writer = NULL;
+    rw->writer = (pthread_t)0;
   } else if (rw->readers && g_rwlock_read_depth) {
     --rw->readers;
     --g_rwlock_read_depth;

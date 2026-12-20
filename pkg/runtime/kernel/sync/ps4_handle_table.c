@@ -5,7 +5,7 @@
 
 uint32_t ps4_handle_insert(Ps4HandleTable *t, Ps4HandleObject *obj) {
     obj->refs = 1;
-    os_unfair_lock_lock(&t->lock);
+    ps4_table_lock(&t->lock);
     if (!t->slots) {
         t->slots = calloc(t->max, sizeof(*t->slots));
     }
@@ -19,38 +19,38 @@ uint32_t ps4_handle_insert(Ps4HandleTable *t, Ps4HandleObject *obj) {
             break;
         }
     }
-    os_unfair_lock_unlock(&t->lock);
+    ps4_table_unlock(&t->lock);
     return id;
 }
 
 Ps4HandleObject *ps4_handle_get(Ps4HandleTable *t, uint32_t id) {
     Ps4HandleObject *obj = NULL;
-    os_unfair_lock_lock(&t->lock);
+    ps4_table_lock(&t->lock);
     if (t->slots && id >= 1 && id <= t->max) {
         obj = t->slots[id - 1];
         if (obj) {
             obj->refs++;
         }
     }
-    os_unfair_lock_unlock(&t->lock);
+    ps4_table_unlock(&t->lock);
     return obj;
 }
 
 Ps4HandleObject *ps4_handle_remove(Ps4HandleTable *t, uint32_t id) {
     Ps4HandleObject *obj = NULL;
-    os_unfair_lock_lock(&t->lock);
+    ps4_table_lock(&t->lock);
     if (t->slots && id >= 1 && id <= t->max) {
         obj = t->slots[id - 1];
         t->slots[id - 1] = NULL;
     }
-    os_unfair_lock_unlock(&t->lock);
+    ps4_table_unlock(&t->lock);
     return obj;
 }
 
 void ps4_handle_put(Ps4HandleTable *t, Ps4HandleObject *obj) {
-    os_unfair_lock_lock(&t->lock);
+    ps4_table_lock(&t->lock);
     const bool last = --obj->refs == 0;
-    os_unfair_lock_unlock(&t->lock);
+    ps4_table_unlock(&t->lock);
     if (last) {
         obj->destroy(obj);
     }

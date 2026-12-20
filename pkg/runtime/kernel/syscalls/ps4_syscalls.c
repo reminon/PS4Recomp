@@ -1,4 +1,5 @@
 #include "ps4_syscalls.h"
+#include "ps4_platform.h"
 #include "ps4_kernel_sys.h"
 #include "ps4_hitch.h"
 #include "ps4_net.h"
@@ -19,6 +20,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -784,11 +786,11 @@ struct ps4_stat {
   uint32_t st_gid;          // 0x10
   uint32_t st_rdev;         // 0x14
   int64_t st_atime_sec;     // 0x18
-  int64_t st_atime_nsec;    // 0x20
+  int64_t st_atime_ns;    // 0x20
   int64_t st_mtime_sec;     // 0x28
-  int64_t st_mtime_nsec;    // 0x30
+  int64_t st_mtime_ns;    // 0x30
   int64_t st_ctime_sec;     // 0x38
-  int64_t st_ctime_nsec;    // 0x40
+  int64_t st_ctime_ns;    // 0x40
   int64_t st_size;          // 0x48
   int64_t st_blocks;        // 0x50
   uint32_t st_blksize;      // 0x58
@@ -829,26 +831,31 @@ static void fill_ps4_stat(struct ps4_stat *gst, const struct stat *st) {
   gst->st_rdev = (uint32_t)st->st_rdev;
 #if defined(__APPLE__)
   gst->st_atime_sec = (int64_t)st->st_atimespec.tv_sec;
-  gst->st_atime_nsec = (int64_t)st->st_atimespec.tv_nsec;
+  gst->st_atime_ns = (int64_t)st->st_atimespec.tv_nsec;
   gst->st_mtime_sec = (int64_t)st->st_mtimespec.tv_sec;
-  gst->st_mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
+  gst->st_mtime_ns = (int64_t)st->st_mtimespec.tv_nsec;
   gst->st_ctime_sec = (int64_t)st->st_ctimespec.tv_sec;
-  gst->st_ctime_nsec = (int64_t)st->st_ctimespec.tv_nsec;
+  gst->st_ctime_ns = (int64_t)st->st_ctimespec.tv_nsec;
   gst->st_birthtim_sec = (int64_t)st->st_birthtimespec.tv_sec;
   gst->st_birthtim_nsec = (int64_t)st->st_birthtimespec.tv_nsec;
 #else
   gst->st_atime_sec = (int64_t)st->st_atim.tv_sec;
-  gst->st_atime_nsec = (int64_t)st->st_atim.tv_nsec;
+  gst->st_atime_ns = (int64_t)st->st_atim.tv_nsec;
   gst->st_mtime_sec = (int64_t)st->st_mtim.tv_sec;
-  gst->st_mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+  gst->st_mtime_ns = (int64_t)st->st_mtim.tv_nsec;
   gst->st_ctime_sec = (int64_t)st->st_ctim.tv_sec;
-  gst->st_ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
+  gst->st_ctime_ns = (int64_t)st->st_ctim.tv_nsec;
 #endif
   gst->st_size = (int64_t)st->st_size;
   gst->st_blocks = (int64_t)st->st_blocks;
   gst->st_blksize = (uint32_t)st->st_blksize;
+#if defined(__APPLE__)
   gst->st_flags = (uint32_t)st->st_flags;
   gst->st_gen = (uint32_t)st->st_gen;
+#else
+  gst->st_flags = 0; // Linux has neither file flags nor generation numbers
+  gst->st_gen = 0;
+#endif
   gst->st_lspare = 0;
 }
 
@@ -997,8 +1004,10 @@ void shim_utimes(GuestContext *ctx) {
 // futimes: shadPS4 posix_futimes. Times hold two OrbisKernelTimeval (int64 tv_sec,
 // int64 tv_usec); NULL sets both to the current time. Returns 0 or a host errno.
 static int futimes_impl(GuestContext *ctx, int fd, uint64_t times_addr) {
-  const struct timeval *host_times = NULL;
-  struct timeval tv[2];
+  // futimens takes nanoseconds and exists on every host this runtime builds for; futimes is
+  // missing from bionic.
+  const struct timespec *host_times = NULL;
+  struct timespec ts[2];
   if (times_addr) {
     if (!ctx->mem_base || times_addr > ctx->mem_size || ctx->mem_size - times_addr < 4 * sizeof(int64_t)) {
       return EFAULT;
@@ -1008,13 +1017,13 @@ static int futimes_impl(GuestContext *ctx, int fd, uint64_t times_addr) {
     if (guest_tv[1] < 0 || guest_tv[1] >= 1000000 || guest_tv[3] < 0 || guest_tv[3] >= 1000000) {
       return EINVAL;
     }
-    tv[0].tv_sec = (time_t)guest_tv[0];
-    tv[0].tv_usec = (suseconds_t)guest_tv[1];
-    tv[1].tv_sec = (time_t)guest_tv[2];
-    tv[1].tv_usec = (suseconds_t)guest_tv[3];
-    host_times = tv;
+    ts[0].tv_sec = (time_t)guest_tv[0];
+    ts[0].tv_nsec = (long)guest_tv[1] * 1000;
+    ts[1].tv_sec = (time_t)guest_tv[2];
+    ts[1].tv_nsec = (long)guest_tv[3] * 1000;
+    host_times = ts;
   }
-  return futimes(fd, host_times) < 0 ? errno : 0;
+  return futimens(fd, host_times) < 0 ? errno : 0;
 }
 
 void shim_futimes(GuestContext *ctx) {

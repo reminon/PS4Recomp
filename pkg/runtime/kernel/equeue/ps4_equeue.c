@@ -30,7 +30,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
 #include <sys/event.h>
+#else
+#include <sys/eventfd.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -87,11 +91,21 @@ static void queue_put(Equeue *q) {
     free(q);
 }
 
+// A descriptor to name the queue with: a host kqueue on macOS (as shadPS4 does), an eventfd, which
+// only reserves a number, elsewhere. -1 with errno set on failure.
+static int reserve_handle_fd(void) {
+#if defined(__APPLE__)
+    return kqueue();
+#else
+    return eventfd(0, EFD_CLOEXEC);
+#endif
+}
+
 // Creates a queue named name: its handle, or -errno.
 static int queue_create(const char *name) {
     Equeue *q = calloc(1, sizeof *q);
     if (!q) return -ENOMEM;
-    q->id = kqueue();
+    q->id = reserve_handle_fd();
     if (q->id < 0) {
         const int e = errno;
         free(q);

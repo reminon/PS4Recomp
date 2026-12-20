@@ -23,6 +23,7 @@
 //   cancelled; it has no joiner to wake.
 
 #include "recomp_runtime.h"
+#include "ps4_platform.h"
 #include "ps4_threading.h"
 #include <inttypes.h>
 #include <errno.h>
@@ -1231,7 +1232,7 @@ static int rename_thread(GuestContext *ctx, uint64_t handle, uint64_t name_addr)
   if (e) return e;
   memset(t->name, 0, sizeof(t->name));
   strncpy(t->name, name, sizeof(t->name) - 1);
-  if (t == g_current_thread) pthread_setname_np(t->name);
+  if (t == g_current_thread) ps4_thread_set_self_name(t->name);
   thread_unref_locked(t);
   return 0;
 }
@@ -1561,7 +1562,7 @@ static void stall_profile_sample_all(void) {
 
 static _Atomic uint64_t g_last_present_ns;
 
-static uint64_t stall_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static uint64_t stall_now_ns(void) { return ps4_host_uptime_ns(); }
 
 static void stall_dump_threads(double stalled_ms) {
   fprintf(stderr, "[stall] no frame for %.0f ms; guest threads:\n", stalled_ms);

@@ -7,7 +7,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <unistd.h>
-#include <CommonCrypto/CommonDigest.h>
+#include "ps4_crypto.h"
 
 #define MAX_PRX_MODULES 64
 #define MAX_MODULE_INIT 64
@@ -63,12 +63,12 @@ static const char k_b64[] =
 
 // Sony NID: SHA-1(name || suffix), first 8 bytes byte-swapped, base64 without padding, '/' → '-'.
 static void sce_nid(const char *name, char out[12]) {
-    uint8_t hash[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1_CTX sha;
-    CC_SHA1_Init(&sha);
-    CC_SHA1_Update(&sha, name, strlen(name));
-    CC_SHA1_Update(&sha, k_nid_suffix, sizeof(k_nid_suffix));
-    CC_SHA1_Final(hash, &sha);
+    uint8_t hash[PS4_SHA1_SIZE];
+    Ps4Sha1 sha;
+    ps4_sha1_init(&sha);
+    ps4_sha1_update(&sha, name, strlen(name));
+    ps4_sha1_update(&sha, k_nid_suffix, sizeof(k_nid_suffix));
+    ps4_sha1_final(&sha, hash);
 
     uint8_t rev[8];
     for (int i = 0; i < 8; i++) {
