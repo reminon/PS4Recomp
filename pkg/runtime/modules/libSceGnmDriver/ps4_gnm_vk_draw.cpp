@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -1747,6 +1748,43 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     const ps4gnm::RowFmt rf = t ? RowFmtOf(t->fmt, &srgb) : ps4gnm::RowFmt::Unknown;
     if (!t || rf == ps4gnm::RowFmt::Unknown || t->samples != 1) return false;
     const uint32_t w = std::min(width, t->w), h = std::min(height, t->h);
+    static const bool cpu_present = getenv("PS4_GNM_VK_CPU_PRESENT") != nullptr;
+    if (!cpu_present && !ps4gnm::IsLinearVideoOut(pixel_format) &&
+        (t->fmt == VK_FORMAT_B8G8R8A8_UNORM || t->fmt == VK_FORMAT_R8G8B8A8_UNORM)) {
+        // GPU presentation: the finished target is blitted into the swapchain, no pixels go through the CPU.
+        VkCommandBuffer cmd = Cmd();
+        EndPass(cmd);
+        Barrier(cmd);
+        D.written_since_barrier = false;
+        const auto t_flush = std::chrono::steady_clock::now();
+        ps4draw::Flush(true);
+        const auto t_present = std::chrono::steady_clock::now();
+        const int pr = ps4_metal_screen_present_vk_image((uint64_t)t->img, (int)w, (int)h);
+        const auto t_done = std::chrono::steady_clock::now();
+        if (pr != -2) {
+            if (on_done) on_done();
+            static uint64_t gframes;
+            static double flush_ms, present_ms;
+            static std::chrono::steady_clock::time_point window_start;
+            using Ms = std::chrono::duration<double, std::milli>;
+            if (gframes == 0) window_start = t_flush;
+            flush_ms += Ms(t_present - t_flush).count();
+            present_ms += Ms(t_done - t_present).count();
+            ++gframes;
+            if (gframes % 120 == 0) {
+                const double wall_ms = Ms(t_done - window_start).count();
+                DLOG("present timing, last 120 frames: %.1f ms per frame (%.1f fps); waiting for the GPU %.2f ms, "
+                     "blit + display pacing %.2f ms, everything else %.2f ms\n",
+                     wall_ms / 120, 120000.0 / wall_ms, flush_ms / 120, present_ms / 120,
+                     (wall_ms - flush_ms - present_ms) / 120);
+                flush_ms = present_ms = 0;
+                window_start = t_done;
+                PrintDrawStats();
+            }
+            return true;
+        }
+        // not possible now (output gamma): the CPU path below presents this frame
+    }
     const uint32_t bpe = ps4gnm::RowFmtBytes(rf);
     const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * bpe;
     if (g_readback.size < bytes) {

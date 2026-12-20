@@ -548,6 +548,78 @@ bool PresentLocked(const void* pixels, size_t pitch, uint32_t w, uint32_t h) {
     return r == VK_SUBOPTIMAL_KHR || Ok(r, "vkQueuePresentKHR");
 }
 
+// Presents a finished image of the renderer: it is blitted into the swapchain image like frame_image is.
+bool PresentImageLocked(VkImage src, uint32_t w, uint32_t h) {
+    if (!EnsureTarget()) return false;
+    WaitFence(); // g.cmd is free again
+
+    uint32_t index = 0;
+    VkResult r = vkAcquireNextImageKHR(g.device, g.swapchain, kFenceTimeoutNs, g.acquire_sem, VK_NULL_HANDLE, &index);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        DestroySwapchain();
+        return false;
+    }
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        Ok(r, "vkAcquireNextImageKHR");
+        return false;
+    }
+    VkCommandBuffer cmd = g.cmd;
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    VkImage target = g.sc_images[index];
+    Barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkClearColorValue black{};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    const VkRect2D fit = FitRect(w, h, g.sc_extent);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[0] = {fit.offset.x, fit.offset.y, 0};
+    blit.dstOffsets[1] = {fit.offset.x + (int32_t)fit.extent.width, fit.offset.y + (int32_t)fit.extent.height, 1};
+    vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    Barrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    vkEndCommandBuffer(cmd);
+
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &g.acquire_sem;
+    si.pWaitDstStageMask = &wait_stage;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &g.sc_render_sems[index];
+    {
+        std::lock_guard<std::mutex> ql(g.vk->queue_mu);
+        if (!Ok(vkQueueSubmit(g.queue, 1, &si, g.fence), "vkQueueSubmit")) return false;
+    }
+    g.fence_pending = true;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &g.sc_render_sems[index];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &g.swapchain;
+    pi.pImageIndices = &index;
+    {
+        std::lock_guard<std::mutex> ql(g.vk->queue_mu);
+        r = vkQueuePresentKHR(g.queue, &pi);
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        WaitIdle();
+        g.fence_pending = false;
+        vkResetFences(g.device, 1, &g.fence);
+        DestroySwapchain();
+        return false;
+    }
+    return r == VK_SUBOPTIMAL_KHR || Ok(r, "vkQueuePresentKHR");
+}
+
 } // namespace
 
 extern "C" {
@@ -568,6 +640,21 @@ int ps4_metal_screen_present_frame(const void* pixels, size_t pitch, int width, 
     if (PresentLocked(pixels, pitch, (uint32_t)width, (uint32_t)height)) return 0;
     // No window, or a swapchain that could not be built: the frame is dropped. Sleep a refresh so a
     // guest that flips in a loop does not spin while the app is in the background.
+    struct timespec ts = {0, (long)kRefreshNs};
+    nanosleep(&ts, nullptr);
+    return -1;
+}
+
+int ps4_metal_screen_present_vk_image(uint64_t vk_image, int width, int height) {
+    if (!vk_image || width <= 0 || height <= 0) return -2;
+    float gamma;
+    const uint32_t bits = g_gamma_bits.load();
+    memcpy(&gamma, &bits, 4);
+    if (gamma > 0.0f && fabsf(gamma - 1.0f) >= 1e-4f) return -2; // the CPU path applies the gamma curve
+    std::lock_guard<std::mutex> lock(g.mutex);
+    if (!EnsureDevice()) return -2;
+    PaceFlip();
+    if (PresentImageLocked((VkImage)vk_image, (uint32_t)width, (uint32_t)height)) return 0;
     struct timespec ts = {0, (long)kRefreshNs};
     nanosleep(&ts, nullptr);
     return -1;

@@ -11,6 +11,11 @@ extern "C" {
 
 int ps4_metal_screen_init(int width, int height, const char *title);
 int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, int height);
+// Android: presents a Vulkan image (a VkImage handle, layout GENERAL, usage TRANSFER_SRC, 8-bit UNORM, in the
+// device of ps4_vk_context) whose GPU work has completed, with a blit into the swapchain. Returns 0 when shown,
+// -1 when dropped, and -2 when it cannot be done (output gamma is active, no device): the caller then presents
+// pixels with ps4_metal_screen_present_frame.
+int ps4_metal_screen_present_vk_image(uint64_t vk_image, int width, int height);
 // Present a BGRA8Unorm MTLTexture (id<MTLTexture> bridged to void*) whose GPU work has completed.
 int ps4_metal_screen_present_texture(void *texture);
 // GPU presentation goes through the presenter thread (see docs/present-pacing.md):
