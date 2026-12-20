@@ -267,6 +267,31 @@ void FreeChunk(Chunk& c) {
     if (c.mem) vkFreeMemory(D.vk->device, c.mem, nullptr);
     c = Chunk{};
 }
+// Arena chunks are recycled: a fresh 32 MiB host-visible allocation costs milliseconds, and every submission would
+// otherwise make one. A chunk goes back to the pool once the GPU work that used it has completed (on the completion thread).
+std::mutex g_chunk_pool_mu;
+std::vector<Chunk> g_chunk_pool;
+constexpr size_t kChunkPoolMax = 8;
+bool TakeChunk(VkDeviceSize n, Chunk* c) {
+    std::lock_guard<std::mutex> lock(g_chunk_pool_mu);
+    if (g_chunk_pool.empty() || n > g_chunk_pool.back().size) return false;
+    *c = g_chunk_pool.back();
+    g_chunk_pool.pop_back();
+    c->used = 0;
+    return true;
+}
+void ReleaseChunk(Chunk& c) {
+    {
+        std::lock_guard<std::mutex> lock(g_chunk_pool_mu);
+        if (c.size == kChunk && g_chunk_pool.size() < kChunkPoolMax) {
+            c.used = 0;
+            g_chunk_pool.push_back(c);
+            c = Chunk{};
+            return;
+        }
+    }
+    FreeChunk(c);
+}
 
 // The frame of the open command buffer: when that has been submitted since, its resources go to
 // the completion of its submission and a new frame starts.
@@ -279,7 +304,7 @@ Frame& CurFrame() {
             ps4draw::AfterGpu([fr] {
                 for (auto& f : fr->dtors) f();
                 for (auto& p : fr->pools) vkDestroyDescriptorPool(D.vk->device, p, nullptr);
-                for (auto& c : fr->chunks) FreeChunk(c);
+                for (auto& c : fr->chunks) ReleaseChunk(c);
             });
         }
         D.frame = Frame{};
@@ -307,7 +332,7 @@ bool ArenaAlloc(VkDeviceSize n, VkBuffer* buf, VkDeviceSize* off, uint8_t** ptr)
     const VkBufferUsageFlags use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (!MakeHostBuffer(std::max(kChunk, n), use, &c)) return false;
+    if (!TakeChunk(n, &c) && !MakeHostBuffer(std::max(kChunk, n), use, &c)) return false;
     c.used = n;
     *buf = c.buf;
     *off = 0;
