@@ -167,6 +167,25 @@ DrawState D;
 
 // ---- Helpers --------------------------------------------------------------------------------------
 
+// Time spent inside the draw path, split by part; printed with the draw stats.
+struct Prof {
+    uint64_t ns[6] = {}, calls[6] = {}, bytes[6] = {};
+};
+enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfPipe, kProfUpload };
+const char* const kProfName[6] = {"whole draw call", "texture change hash", "guest buffer copy", "flat buffer build", "pipeline/shader lookup", "texture upload"};
+Prof g_prof;
+struct ProfScope {
+    ProfPart p;
+    uint64_t b;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ProfScope(ProfPart part, uint64_t bytes = 0) : p(part), b(bytes) {}
+    ~ProfScope() {
+        g_prof.ns[p] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        ++g_prof.calls[p];
+        g_prof.bytes[p] += b;
+    }
+};
+
 uint64_t Fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* b = (const uint8_t*)p;
     for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
@@ -286,6 +305,7 @@ struct Slice {
 // Copies guest [addr, addr + n) (clamped to guest memory, zero padded to `pad`) into the arena.
 bool CopyGuest(uint64_t addr, uint64_t n, uint64_t pad, Slice* out) {
     n = std::min<uint64_t>(n, kMaxBufferCopy);
+    ProfScope prof(kProfCopy, n);
     uint8_t* p;
     const uint64_t total = std::max(n, pad);
     if (!ArenaAlloc(total, &out->buf, &out->off, &p)) return false;
@@ -613,6 +633,7 @@ VkImageView DummyView(VkImageViewType vt) {
 // ---- Textures ------------------------------------------------------------------------------------------
 
 uint64_t SampleHash(uint64_t addr, uint64_t bytes) {
+    ProfScope prof(kProfHash, bytes);
     if (!GuestRangeOk(addr, 1)) return 0;
     bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
     const uint8_t* p = D.g->mem_base + addr;
@@ -1141,7 +1162,10 @@ gcn_push_data MakePush(const uint32_t* regs) {
 // Writes the descriptor set of one stage. false: the draw cannot be made (reason noted).
 bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut* out) {
     std::vector<uint32_t> flat(std::max<uint32_t>(s->info.flatbuf_size_dw, 16));
-    gcn_shader_build_flatbuf(s->sh, ud, ReadGuest, nullptr, flat.data(), flat.size());
+    {
+        ProfScope prof(kProfFlat);
+        gcn_shader_build_flatbuf(s->sh, ud, ReadGuest, nullptr, flat.data(), flat.size());
+    }
     gcn_push_data push = MakePush(regs);
 
     std::vector<VkDescriptorBufferInfo> binfo;
@@ -1320,6 +1344,7 @@ void OnBeforeSubmit(VkCommandBuffer cmd) {
 }
 
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
+    ProfScope prof_draw(kProfDraw);
     if (!SetupDraw(ctx)) return true;
     if (args.indirect_addr != 0) return false;
     D.draws++;
@@ -1898,6 +1923,10 @@ void PrintDrawStats() {
             any = true;
         }
     fprintf(stderr, "%s\n", any ? "" : " none");
+    for (int i = 0; i < 6; ++i)
+        if (g_prof.calls[i])
+            DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,
+                 (unsigned long long)g_prof.calls[i], g_prof.ns[i] / 1e3 / g_prof.calls[i], g_prof.bytes[i] / 1048576.0);
     for (auto& kv : D.target_draws) DLOG("  draws into target 0x%llx: %llu\n", (unsigned long long)kv.first, (unsigned long long)kv.second);
 }
 
