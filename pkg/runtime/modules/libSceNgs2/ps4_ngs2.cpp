@@ -1080,7 +1080,7 @@ static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
 // One line per large PCM16 block: its first bytes and the level of three windows (start, middle,
 // end). Real music has a peak well below full scale and a mean far below the peak; noise from a
 // wrongly filled buffer has a mean near a third of full scale and many clipped samples.
-static void LogLargePcmBlock(GuestContext* ctx, uint64_t voice, const QueuedBlock& q) {
+static void LogLargeBlock(GuestContext* ctx, uint64_t voice, const QueuedBlock& q, bool pcm16) {
     if (q.block.dataSize < (1u << 20)) return;
     const uint8_t* d = (const uint8_t*)GuestRange(ctx, q.data + q.block.dataOffset, q.block.dataSize);
     if (!d) {
@@ -1090,8 +1090,10 @@ static void LogLargePcmBlock(GuestContext* ctx, uint64_t voice, const QueuedBloc
     }
     char head[16 * 3 + 1] = {0};
     for (int i = 0; i < 16; ++i) snprintf(head + i * 3, 4, "%02x ", d[i]);
-    fprintf(stderr, "[ngs2] voice 0x%llx large block (%u bytes) starts: %s\n", (unsigned long long)voice,
-            q.block.dataSize, head);
+    fprintf(stderr, "[ngs2] voice 0x%llx large block (%u bytes, offset %u, skip %u, %u samples, %u repeats) starts: %s\n",
+            (unsigned long long)voice, q.block.dataSize, q.block.dataOffset, q.block.numSkipSamples, q.block.numSamples,
+            q.block.numRepeats, head);
+    if (!pcm16) return;
     const uint32_t frames = q.block.dataSize / 2;
     const uint32_t window = 32768;
     for (int w = 0; w < 3; ++w) {
@@ -1129,7 +1131,7 @@ static void QueueBlocks(GuestContext* ctx, Voice& v, const OrbisNgs2SamplerVoice
         QueuedBlock& q = s.queue[(s.head + s.count++) % MaxQueuedBlocks];
         q.data = p.data;
         memcpy(&q.block, &blocks[added], sizeof(q.block));
-        if (s.decoder == Decoder::Pcm16) LogLargePcmBlock(ctx, v.handle, q);
+        LogLargeBlock(ctx, v.handle, q, s.decoder == Decoder::Pcm16);
         if (SamplerTraceEnabled())
             fprintf(stderr, "[ngs2-trace] voice 0x%llx block: size=%u samples=%u skip=%u repeats=%u\n",
                     (unsigned long long)v.handle, q.block.dataSize, q.block.numSamples, q.block.numSkipSamples,
@@ -4223,47 +4225,263 @@ void shim_sceNgs2GetWaveformFrameInfo(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-void shim_sceNgs2ParseWaveformData(GuestContext *ctx) {
-    uint64_t data_addr = ctx->rdi;
-    size_t data_sz = (size_t)ctx->rsi;
-    uint64_t out_info_addr = ctx->rdx;
+// ---- Waveform files: sceNgs2ParseWaveformData and sceNgs2CalcWaveformBlock ----
 
+static uint16_t RiffU16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t RiffU32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// What an ATRAC9 config word says about the stream: bytes of one frame, frames in a superframe,
+// samples of one frame, sample rate and channel count. False when the word is not a config.
+static bool Atrac9Layout(uint32_t config, uint32_t& frame_bytes, uint32_t& frames, uint32_t& frame_samples,
+                         uint32_t& rate, uint32_t& channels) {
+    const uint32_t rate_index = (config >> 20) & 0xf;
+    const uint32_t channel_index = (config >> 17) & 0x7;
+    if ((config >> 24) != 0xfe || channel_index >= 6 || rate_index >= 16) return false;
+    frame_bytes = ((config >> 5) & 0x7ff) + 1;
+    frames = 1u << ((config >> 3) & 3);
+    frame_samples = 1u << SamplingRateIndexToFrameSamplesPower[rate_index];
+    rate = (uint32_t)SampleRates[rate_index];
+    channels = (uint32_t)ChannelConfigs[channel_index].ChannelCount;
+    return rate != 0 && channels != 0;
+}
+
+// Fills `info` from a RIFF/WAVE file: PCM (16 or 24 bit integer, 32 bit float) or ATRAC9 (format tag
+// 0xFFFE with the ATRAC9 sub-format, the .at9 layout: 'fact' holds the sample count, the overlap and
+// the encoder delay; the config word is the 4 bytes after the 4-byte version). A 'smpl' loop
+// splits the playback into an intro block and a loop block; every block's dataOffset counts from the
+// start of the file. numRepeats stays 0: the title sets what repeats. False, with `why`, when the
+// data is not such a file.
+static bool ParseWaveformFile(const uint8_t* d, size_t size, OrbisNgs2WaveformInfo& info, const char*& why) {
+    static const uint8_t kAtrac9Guid[16] = {0xD2, 0x42, 0xE1, 0x47, 0xBA, 0x36, 0x8D, 0x4D,
+                                            0x88, 0xFC, 0x61, 0x65, 0x4F, 0x8C, 0x83, 0x6C};
+    memset(&info, 0, sizeof(info));
+    if (size < 12 || memcmp(d, "RIFF", 4) != 0 || memcmp(d + 8, "WAVE", 4) != 0) {
+        why = "not a RIFF/WAVE file";
+        return false;
+    }
+    const uint8_t *fmt = nullptr, *fact = nullptr, *smpl = nullptr;
+    uint32_t fmt_size = 0, fact_size = 0, smpl_size = 0, data_off = 0, data_size = 0;
+    bool have_data = false;
+    for (size_t off = 12; off + 8 <= size;) {
+        const uint32_t csz = RiffU32(d + off + 4);
+        const uint8_t* body = d + off + 8;
+        const size_t avail = size - (off + 8);
+        const uint32_t usable = (uint32_t)std::min<size_t>(csz, avail);
+        if (!memcmp(d + off, "fmt ", 4)) { fmt = body; fmt_size = usable; }
+        else if (!memcmp(d + off, "fact", 4)) { fact = body; fact_size = usable; }
+        else if (!memcmp(d + off, "smpl", 4)) { smpl = body; smpl_size = usable; }
+        else if (!memcmp(d + off, "data", 4)) {
+            data_off = (uint32_t)(off + 8);
+            data_size = usable;
+            have_data = true;
+            break;
+        }
+        off += 8 + (size_t)csz + (csz & 1);
+    }
+    if (!fmt || fmt_size < 16 || !have_data) {
+        why = "no fmt or data chunk";
+        return false;
+    }
+    const uint32_t tag = RiffU16(fmt), channels = RiffU16(fmt + 2), rate = RiffU32(fmt + 4), bits = RiffU16(fmt + 14);
+    OrbisNgs2WaveformFormat& f = info.format;
+    uint32_t unit_bytes = 0, unit_samples = 1, per_frame = 1, frame_bytes = 0, frame_samples = 1;
+    if (tag == 0xFFFE) {
+        uint32_t fb, fr, fs, crate, cch;
+        if (fmt_size < 48 || memcmp(fmt + 24, kAtrac9Guid, 16) != 0 ||
+            !Atrac9Layout((uint32_t)fmt[44] << 24 | (uint32_t)fmt[45] << 16 | (uint32_t)fmt[46] << 8 | fmt[47], fb, fr,
+                          fs, crate, cch)) {
+            why = "extensible format that is not ATRAC9";
+            return false;
+        }
+        f.waveformType = ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9;
+        f.numChannels = cch;
+        f.sampleRate = crate;
+        f.configData = (uint32_t)fmt[44] << 24 | (uint32_t)fmt[45] << 16 | (uint32_t)fmt[46] << 8 | fmt[47];
+        unit_bytes = fb;
+        unit_samples = fs;
+        per_frame = fr;
+        frame_bytes = fb * fr;
+        frame_samples = fs * fr;
+    } else if (tag == 1 && (bits == 16 || bits == 24)) {
+        f.waveformType = bits == 16 ? ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L : ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L;
+        f.numChannels = channels;
+        f.sampleRate = rate;
+        unit_bytes = frame_bytes = channels * (bits / 8);
+    } else if (tag == 3 && bits == 32) {
+        f.waveformType = ORBIS_NGS2_WAVEFORM_TYPE_PCM_F32L;
+        f.numChannels = channels;
+        f.sampleRate = rate;
+        unit_bytes = frame_bytes = channels * 4;
+    } else {
+        why = "unsupported format tag";
+        return false;
+    }
+    if (f.numChannels == 0 || f.numChannels > MaxChannels || f.sampleRate == 0 || unit_bytes == 0) {
+        why = "bad channel count or sample rate";
+        return false;
+    }
+    const bool at9 = f.waveformType == ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9;
+    uint32_t delay = 0, total = 0;
+    if (at9 && fact && fact_size >= 4) {
+        total = RiffU32(fact);
+        if (fact_size >= 12) delay = RiffU32(fact + 8);
+        else if (fact_size >= 8) delay = RiffU32(fact + 4);
+    }
+    if (!at9) total = data_size / frame_bytes;
+    else if (!total) total = (data_size / frame_bytes) * frame_samples - std::min(delay, (data_size / frame_bytes) * frame_samples);
+    uint32_t loop_begin = 0, loop_end = 0;
+    bool looped = false;
+    if (smpl && smpl_size >= 36 + 24 && RiffU32(smpl + 28) >= 1) {
+        loop_begin = RiffU32(smpl + 36 + 8);
+        loop_end = RiffU32(smpl + 36 + 12);
+        looped = loop_end >= loop_begin && loop_end < total + (at9 ? 0u : 1u) && loop_end > 0;
+        if (!looped) loop_begin = loop_end = 0;
+    }
+    info.dataOffset = data_off;
+    info.dataSize = data_size;
+    info.loopBeginPosition = loop_begin;
+    info.loopEndPosition = loop_end;
+    info.numSamples = total;
+    info.audioUnitSize = unit_bytes;
+    info.numAudioUnitSamples = unit_samples;
+    info.numAudioUnitPerFrame = per_frame;
+    info.audioFrameSize = frame_bytes;
+    info.numAudioFrameSamples = frame_samples;
+    info.numDelaySamples = delay;
+
+    // A block over output samples [first, first + count), counted after the delay: ATRAC9 starts on
+    // the superframe before the first sample's, to prime the decoder, and skips up to that sample.
+    auto block = [&](OrbisNgs2WaveformBlock& b, uint32_t first, uint32_t count) {
+        memset(&b, 0, sizeof(b));
+        if (!at9) {
+            const uint32_t from = std::min(first * frame_bytes, data_size);
+            b.dataOffset = data_off + from;
+            b.dataSize = std::min(count * frame_bytes, data_size - from);
+            b.numSamples = count;
+            return;
+        }
+        const uint64_t pos = (uint64_t)first + delay;
+        const uint32_t k = (uint32_t)(pos / frame_samples);
+        const uint32_t start = k ? k - 1 : 0;
+        const uint64_t end_frame = (pos + count + frame_samples - 1) / frame_samples;
+        const uint64_t from = std::min<uint64_t>((uint64_t)start * frame_bytes, data_size);
+        const uint64_t to = std::min<uint64_t>(end_frame * frame_bytes, data_size);
+        b.dataOffset = data_off + (uint32_t)from;
+        b.dataSize = (uint32_t)(to - from);
+        b.numSkipSamples = (uint32_t)(pos - (uint64_t)start * frame_samples);
+        b.numSamples = count;
+    };
+    if (looped) {
+        info.numBlocks = 2;
+        block(info.aBlock[0], 0, loop_begin);
+        block(info.aBlock[1], loop_begin, loop_end - loop_begin + 1);
+    } else {
+        info.numBlocks = 1;
+        block(info.aBlock[0], 0, total);
+        if (!at9 || !(fact && fact_size >= 4)) info.aBlock[0].numSamples = at9 ? 0 : total;
+    }
+    return true;
+}
+
+void shim_sceNgs2ParseWaveformData(GuestContext *ctx) {
+    const uint64_t data_addr = ctx->rdi;
+    const uint64_t data_sz = ctx->rsi;
+    const uint64_t out_info_addr = ctx->rdx;
     if (!out_info_addr) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
         SHIM_RETURN();
     }
-
-    auto* info = (OrbisNgs2WaveformInfo*)(ctx->mem_base + out_info_addr);
-    memset(info, 0, sizeof(*info));
-    info->format.waveformType = 0x12; // PCM 16-bit LE
-    info->format.numChannels = 2;
-    info->format.sampleRate = 48000;
-    info->dataSize = (uint32_t)data_sz;
-    info->numSamples = data_sz >= 4 ? (uint32_t)(data_sz / 4) : 0;
-    info->numBlocks = 1;
-    info->aBlock[0].numSamples = info->numSamples;
-    info->aBlock[0].dataSize = (uint32_t)data_sz;
-
+    uint8_t* out = GuestRange(ctx, out_info_addr, sizeof(OrbisNgs2WaveformInfo));
+    const uint8_t* data = data_sz ? GuestRange(ctx, data_addr, data_sz) : nullptr;
+    if (!out || !data) {
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+        SHIM_RETURN();
+    }
+    OrbisNgs2WaveformInfo info;
+    const char* why = "";
+    if (!ParseWaveformFile(data, (size_t)data_sz, info, why)) {
+        NGS2_WARN(16, "sceNgs2ParseWaveformData: %llu bytes at 0x%llx rejected: %s\n", (unsigned long long)data_sz,
+                  (unsigned long long)data_addr, why);
+        memset(out, 0, sizeof(info));
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_WAVEFORM_FORMAT;
+        SHIM_RETURN();
+    }
+    memcpy(out, &info, sizeof(info));
+    NGS2_WARN(64, "sceNgs2ParseWaveformData: type 0x%x, %u ch, %u Hz, config 0x%08x, data at %u (%u bytes), %u samples, "
+                  "delay %u, loop %u-%u, %u blocks (block 0: offset %u, %u bytes, skip %u, %u samples)\n",
+              info.format.waveformType, info.format.numChannels, info.format.sampleRate, info.format.configData,
+              info.dataOffset, info.dataSize, info.numSamples, info.numDelaySamples, info.loopBeginPosition,
+              info.loopEndPosition, info.numBlocks, info.aBlock[0].dataOffset, info.aBlock[0].dataSize,
+              info.aBlock[0].numSkipSamples, info.aBlock[0].numSamples);
     ctx->rax = 0;
     SHIM_RETURN();
 }
 
+// sceNgs2CalcWaveformBlock(format, samplePos, numSamples, outBlock): the block of raw waveform data (no
+// file header: dataOffset counts from the first byte) that plays numSamples from samplePos. ATRAC9
+// starts format->frameMargin superframes early to prime the decoder and skips up to the sample; how
+// frameOffset and frameMargin are meant is not verified against the PS4 library (frameOffset is
+// added to samplePos as encoder delay).
 void shim_sceNgs2CalcWaveformBlock(GuestContext *ctx) {
-    uint64_t fmt_addr = ctx->rdi;
-    uint32_t sample_pos = (uint32_t)ctx->rsi;
-    uint32_t num_samples = (uint32_t)ctx->rdx;
-    uint64_t out_block_addr = ctx->rcx;
-
+    const uint64_t fmt_addr = ctx->rdi;
+    const uint32_t sample_pos = (uint32_t)ctx->rsi;
+    const uint32_t num_samples = (uint32_t)ctx->rdx;
+    const uint64_t out_block_addr = ctx->rcx;
     if (!out_block_addr) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
         SHIM_RETURN();
     }
-
-    auto* block = (OrbisNgs2WaveformBlock*)(ctx->mem_base + out_block_addr);
-    memset(block, 0, sizeof(*block));
-    block->numSamples = num_samples;
-    block->dataOffset = sample_pos * 4;
-
+    uint8_t* out = GuestRange(ctx, out_block_addr, sizeof(OrbisNgs2WaveformBlock));
+    const uint8_t* fmt_bytes = GuestRange(ctx, fmt_addr, sizeof(OrbisNgs2WaveformFormat));
+    if (!out || !fmt_bytes) {
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+        SHIM_RETURN();
+    }
+    OrbisNgs2WaveformFormat f;
+    memcpy(&f, fmt_bytes, sizeof(f));
+    OrbisNgs2WaveformBlock b{};
+    b.numSamples = num_samples;
+    switch (f.waveformType) {
+    case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L:
+    case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L:
+    case ORBIS_NGS2_WAVEFORM_TYPE_PCM_F32L: {
+        const uint32_t bytes = f.waveformType == ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L ? 2
+                               : f.waveformType == ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L ? 3 : 4;
+        b.dataOffset = sample_pos * f.numChannels * bytes;
+        b.dataSize = num_samples * f.numChannels * bytes;
+        break;
+    }
+    case ORBIS_NGS2_WAVEFORM_TYPE_VAG: {
+        const uint32_t group = PS4_VAG_FRAME_BYTES * f.numChannels;
+        const uint32_t first = sample_pos / PS4_VAG_FRAME_SAMPLES;
+        b.numSkipSamples = sample_pos % PS4_VAG_FRAME_SAMPLES;
+        b.dataOffset = first * group;
+        b.dataSize = ((b.numSkipSamples + num_samples + PS4_VAG_FRAME_SAMPLES - 1) / PS4_VAG_FRAME_SAMPLES) * group;
+        break;
+    }
+    case ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9: {
+        uint32_t fb, fr, fs, rate, ch;
+        if (!Atrac9Layout(f.configData, fb, fr, fs, rate, ch)) {
+            ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_WAVEFORM_FORMAT;
+            SHIM_RETURN();
+        }
+        const uint32_t super_samples = fs * fr, super_bytes = fb * fr;
+        const uint64_t pos = (uint64_t)sample_pos + f.frameOffset;
+        const uint32_t k = (uint32_t)(pos / super_samples);
+        const uint32_t start = k > f.frameMargin ? k - f.frameMargin : 0;
+        const uint64_t end = (pos + num_samples + super_samples - 1) / super_samples;
+        b.dataOffset = start * super_bytes;
+        b.dataSize = (uint32_t)((end - start) * super_bytes);
+        b.numSkipSamples = (uint32_t)(pos - (uint64_t)start * super_samples);
+        break;
+    }
+    default:
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
+        SHIM_RETURN();
+    }
+    memcpy(out, &b, sizeof(b));
     ctx->rax = 0;
     SHIM_RETURN();
 }
