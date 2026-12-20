@@ -158,6 +158,7 @@ struct DrawState {
     uint64_t skipped[kSkipCount] = {};
     uint64_t tick = 0;
     std::map<uint64_t, uint64_t> target_draws;
+    uint64_t resolves = 0;
     std::atomic<bool> any_logged{false};
 };
 DrawState D;
@@ -1282,7 +1283,37 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     rs.depth.extent_height = dbx >> 16;
     using P = ps4gnm::PrimitiveType;
 
-    if (rs.color_mode == 2 || rs.color_mode == 3 || rs.color_mode == 5) return true; // fast-clear elimination, resolve
+    if (rs.color_mode == 2 || rs.color_mode == 5) return true; // fast-clear elimination, FMASK decompress: nothing to do
+    if (rs.color_mode == 3) {
+        // Resolve: color target 0 is copied into color target 1 (same format, one sample each; the
+        // game renders into an offscreen target and resolves it into the buffer it flips).
+        const auto& sc0 = rs.color[0];
+        const auto& dc0 = rs.color[1];
+        if (!sc0.bound || !dc0.bound) return true;
+        auto ext = [&](const ps4gnm::ColorTarget& c, uint32_t* w, uint32_t* h) {
+            *w = c.extent_width ? c.extent_width : c.pitch;
+            *h = c.extent_height ? c.extent_height : c.height;
+        };
+        uint32_t sw, sh, dw, dh;
+        ext(sc0, &sw, &sh);
+        ext(dc0, &dw, &dh);
+        Target* src = GetTarget(D.colors, sc0.address, VkFromMtlPixelFormat(sc0.mtl_format), sw, sh, false);
+        Target* dst = GetTarget(D.colors, dc0.address, VkFromMtlPixelFormat(dc0.mtl_format), dw, dh, false);
+        VkCommandBuffer cmd = Cmd();
+        if (!src || !dst || !cmd || src->fmt != dst->fmt) {
+            NoteSkip(kSkipTarget, "resolve between incompatible targets", sc0.address);
+            return true;
+        }
+        EndPass(cmd);
+        VkImageCopy rg{};
+        rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rg.extent = {std::min(src->w, dst->w), std::min(src->h, dst->h), 1};
+        vkCmdCopyImage(cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        Barrier(cmd);
+        D.resolves++;
+        D.target_draws[dst->addr] += 0;
+        return true;
+    }
     if (rs.color_mode == 0 && (regs[0xA000] & 0x60) != 0 && !rs.ds.depth_test && !rs.ds.stencil_test && rs.depth.bound &&
         regs[0x2C08] == 0 && (regs[0x2C09] & 0xFF) == 0)
         return true; // depth decompress
@@ -1689,8 +1720,8 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
 }
 
 void PrintDrawStats() {
-    DLOG("draw stats: %llu draws, %llu drawn, %llu passes, %llu texture uploads; skipped:", (unsigned long long)D.draws,
-         (unsigned long long)D.drawn, (unsigned long long)D.passes, (unsigned long long)D.tex_uploads);
+    DLOG("draw stats: %llu draws, %llu drawn, %llu resolves, %llu passes, %llu texture uploads; skipped:", (unsigned long long)D.draws,
+         (unsigned long long)D.drawn, (unsigned long long)D.resolves, (unsigned long long)D.passes, (unsigned long long)D.tex_uploads);
     bool any = false;
     for (int i = 0; i < kSkipCount; ++i)
         if (D.skipped[i]) {
