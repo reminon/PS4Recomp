@@ -336,6 +336,31 @@ static void set_locale_env(ANativeActivity *a) {
     setenv("PS4_LOCALES", tag, 0);
 }
 
+// Debug switches: KEY=VALUE lines of ROOT_DIR/env.txt become environment variables (an app cannot
+// be started with an environment on Android). Blank lines and lines starting with '#' are ignored.
+// A variable that is already set keeps its value.
+static void load_env_file(void) {
+    FILE *f = fopen(ROOT_DIR "/env.txt", "r");
+    if (!f) return;
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t len = strlen(s);
+        while (len && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
+        char *eq = strchr(s, '=');
+        if (!*s || *s == '#' || !eq || eq == s) continue;
+        *eq = 0;
+        if (setenv(s, eq + 1, 0) == 0) {
+            fprintf(stderr, "[ps4-android] env.txt: %s=%s\n", s, eq + 1);
+            n++;
+        }
+    }
+    fclose(f);
+    if (!n) fprintf(stderr, "[ps4-android] env.txt: no variables\n");
+}
+
 static void *host_thread(void *arg) {
     ANativeActivity *a = arg;
     ALooper *looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
@@ -348,6 +373,7 @@ static void *host_thread(void *arg) {
     // The log starts before the game is looked for, so a missing game is written to it too.
     mkdir(ROOT_DIR, 0775);
     start_log();
+    load_env_file();
     fprintf(stderr, "[ps4-android] storage access granted, looking for a game in %s\n", ROOT_DIR);
     char game[1024];
     if (!find_game_dir(game, sizeof(game))) {
