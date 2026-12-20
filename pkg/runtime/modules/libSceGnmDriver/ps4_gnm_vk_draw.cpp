@@ -124,6 +124,7 @@ struct Target {
     VkImageView view = VK_NULL_HANDLE;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0;
+    uint32_t samples = 1;
     uint64_t addr = 0;
     bool depth = false;
     uint64_t last_use = 0;
@@ -544,7 +545,7 @@ VkImageViewType ViewTypeOf(uint32_t amd_type, bool is_array) {
 }
 
 bool CreateImage(VkImageType type, VkFormat fmt, VkExtent3D ext, uint32_t levels, uint32_t layers, VkImageUsageFlags usage,
-                 VkImageCreateFlags flags, VkImage* img, VkDeviceMemory* mem) {
+                 VkImageCreateFlags flags, VkImage* img, VkDeviceMemory* mem, uint32_t samples = 1) {
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = flags;
     ci.imageType = type;
@@ -552,7 +553,7 @@ bool CreateImage(VkImageType type, VkFormat fmt, VkExtent3D ext, uint32_t levels
     ci.extent = ext;
     ci.mipLevels = levels;
     ci.arrayLayers = layers;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.samples = (VkSampleCountFlagBits)samples;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -641,17 +642,34 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
         if (logged_tg++ < 12)
             DLOG("sampling 0x%llx %ux%u type %u samples %u fmt %d: target is %ux%u fmt %d -> %s\n", (unsigned long long)img.address, img.width,
                  img.height, (unsigned)img.type, img.num_samples, (int)VkFromMtlPixelFormat(img.pixel.mtl_format), t->w, t->h, (int)t->fmt,
-                 t->w == img.width && t->h == img.height && img.type == ps4gnm::ImageType::Color2D && img.num_samples == 1 &&
+                 t->w == img.width && t->h == img.height && img.num_samples == t->samples &&
                          VkFromMtlPixelFormat(img.pixel.mtl_format) == t->fmt
                      ? "uses the target"
                      : "does NOT match (guest memory copy used)");
-        if (t->w == img.width && t->h == img.height && img.type == ps4gnm::ImageType::Color2D && img.num_samples == 1) {
+        if (t->w == img.width && t->h == img.height &&
+            (img.type == ps4gnm::ImageType::Color2D || img.type == ps4gnm::ImageType::Color2DMsaa) && img.num_samples == t->samples) {
             const VkFormat fmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
-            const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle));
+            // The T# reads the bytes the target holds. A target in the other red/blue order than the T#
+            // (RGBA8 read, BGRA8 written) is viewed in its own format with red and blue exchanged.
+            const bool same = fmt == t->fmt;
+            const bool swapped = (fmt == VK_FORMAT_R8G8B8A8_UNORM && t->fmt == VK_FORMAT_B8G8R8A8_UNORM) ||
+                                 (fmt == VK_FORMAT_B8G8R8A8_UNORM && t->fmt == VK_FORMAT_R8G8B8A8_UNORM) ||
+                                 (fmt == VK_FORMAT_R8G8B8A8_SRGB && t->fmt == VK_FORMAT_B8G8R8A8_SRGB) ||
+                                 (fmt == VK_FORMAT_B8G8R8A8_SRGB && t->fmt == VK_FORMAT_R8G8B8A8_SRGB);
+            const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ ((uint64_t)swapped << 60);
             auto it = t->sampled_views.find(key);
-            if (it == t->sampled_views.end() && fmt == t->fmt) {
-                VkComponentMapping cm{VkFromCompSwizzle(img.view_swizzle.r), VkFromCompSwizzle(img.view_swizzle.g),
-                                      VkFromCompSwizzle(img.view_swizzle.b), VkFromCompSwizzle(img.view_swizzle.a)};
+            if (it == t->sampled_views.end() && (same || swapped)) {
+                auto comp = [&](ps4gnm::CompSwizzle sw, VkComponentSwizzle self) {
+                    VkComponentSwizzle r = VkFromCompSwizzle(sw);
+                    if (r == VK_COMPONENT_SWIZZLE_IDENTITY) r = self;
+                    if (swapped) {
+                        if (r == VK_COMPONENT_SWIZZLE_R) r = VK_COMPONENT_SWIZZLE_B;
+                        else if (r == VK_COMPONENT_SWIZZLE_B) r = VK_COMPONENT_SWIZZLE_R;
+                    }
+                    return r;
+                };
+                VkComponentMapping cm{comp(img.view_swizzle.r, VK_COMPONENT_SWIZZLE_R), comp(img.view_swizzle.g, VK_COMPONENT_SWIZZLE_G),
+                                      comp(img.view_swizzle.b, VK_COMPONENT_SWIZZLE_B), comp(img.view_swizzle.a, VK_COMPONENT_SWIZZLE_A)};
                 VkImageView v = MakeView(t->img, t->fmt, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_COLOR_BIT);
                 it = t->sampled_views.emplace(key, v).first;
             }
@@ -830,10 +848,23 @@ VkSampler GetSampler(const uint32_t ss[4], bool have, bool depth) {
 // ---- Render targets --------------------------------------------------------------------------------------
 
 Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, uint64_t addr, VkFormat fmt, uint32_t w, uint32_t h,
-                  bool depth) {
+                  bool depth, uint32_t samples = 1) {
     if (!w || !h || fmt == VK_FORMAT_UNDEFINED) return nullptr;
+    {
+        // the sample count the device can do for this kind of attachment (and sample from a shader)
+        const VkSampleCountFlags ok = (depth ? D.vk->props.limits.framebufferDepthSampleCounts
+                                             : D.vk->props.limits.framebufferColorSampleCounts) &
+                                      (depth ? D.vk->props.limits.sampledImageDepthSampleCounts
+                                             : D.vk->props.limits.sampledImageColorSampleCounts);
+        if (samples < 1) samples = 1;
+        if (samples > 1 && !(ok & samples)) {
+            static int logged;
+            if (logged++ < 4) DLOG("%u-sample targets are not supported by the device: using 1 sample\n", samples);
+            samples = 1;
+        }
+    }
     auto& slot = map[addr];
-    if (slot && (slot->fmt != fmt || slot->w != w || slot->h != h)) {
+    if (slot && (slot->fmt != fmt || slot->w != w || slot->h != h || slot->samples != samples)) {
         Target* old = slot.release();
         if (D.pass_open) EndPass(Cmd());
         for (auto& c : D.pass_colors) if (c == old) c = nullptr;
@@ -850,13 +881,14 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     const VkImageUsageFlags use = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     auto t = std::make_unique<Target>();
-    if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, 0, &t->img, &t->mem)) {
+    if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, 0, &t->img, &t->mem, samples)) {
         map.erase(addr);
         return nullptr;
     }
     t->fmt = fmt;
     t->w = w;
     t->h = h;
+    t->samples = samples;
     t->addr = addr;
     t->depth = depth;
     t->view = MakeView(t->img, fmt, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, {}, AspectOf(fmt));
@@ -916,6 +948,7 @@ struct PipeDesc {
     std::vector<VtxAttr> attrs;
     VkFormat color[8] = {};
     VkFormat depth = VK_FORMAT_UNDEFINED;
+    uint32_t samples = 1;
     const RenderState* rs = nullptr;
 };
 
@@ -947,6 +980,7 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
         Put(key, b.write_mask);
     }
     Put(key, pd.depth);
+    Put(key, pd.samples);
     const auto& ds = rs.ds;
     Put(key, ds.depth_test);
     Put(key, ds.depth_write);
@@ -1007,7 +1041,7 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
     rz.depthBiasEnable = rs.raster.depth_bias ? VK_TRUE : VK_FALSE;
     rz.lineWidth = 1.f;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = (VkSampleCountFlagBits)pd.samples;
     VkPipelineDepthStencilStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     dsi.depthTestEnable = ds.depth_test ? VK_TRUE : VK_FALSE;
     dsi.depthWriteEnable = ds.depth_test && ds.depth_write ? VK_TRUE : VK_FALSE;
@@ -1314,18 +1348,29 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         uint32_t sw, sh, dw, dh;
         ext(sc0, &sw, &sh);
         ext(dc0, &dw, &dh);
-        Target* src = GetTarget(D.colors, sc0.address, VkFromMtlPixelFormat(sc0.mtl_format), sw, sh, false);
-        Target* dst = GetTarget(D.colors, dc0.address, VkFromMtlPixelFormat(dc0.mtl_format), dw, dh, false);
+        Target* src = GetTarget(D.colors, sc0.address, VkFromMtlPixelFormat(sc0.mtl_format), sw, sh, false, sc0.num_samples);
+        Target* dst = GetTarget(D.colors, dc0.address, VkFromMtlPixelFormat(dc0.mtl_format), dw, dh, false, dc0.num_samples);
         VkCommandBuffer cmd = Cmd();
         if (!src || !dst || !cmd || src->fmt != dst->fmt) {
             NoteSkip(kSkipTarget, "resolve between incompatible targets", sc0.address);
             return true;
         }
         EndPass(cmd);
-        VkImageCopy rg{};
-        rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        rg.extent = {std::min(src->w, dst->w), std::min(src->h, dst->h), 1};
-        vkCmdCopyImage(cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        if (src->samples != dst->samples && dst->samples != 1) {
+            NoteSkip(kSkipTarget, "resolve into a multisampled target", dc0.address);
+            return true;
+        }
+        if (src->samples > 1) {
+            VkImageResolve rr{};
+            rr.srcSubresource = rr.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rr.extent = {std::min(src->w, dst->w), std::min(src->h, dst->h), 1};
+            vkCmdResolveImage(cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rr);
+        } else {
+            VkImageCopy rg{};
+            rg.srcSubresource = rg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rg.extent = {std::min(src->w, dst->w), std::min(src->h, dst->h), 1};
+            vkCmdCopyImage(cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        }
         Barrier(cmd);
         D.resolves++;
         D.target_draws[dst->addr] += 0;
@@ -1354,7 +1399,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         if (!c.bound) continue;
         const VkFormat f = VkFromMtlPixelFormat(c.mtl_format);
         const uint32_t w = c.extent_width ? c.extent_width : c.pitch, h = c.extent_height ? c.extent_height : c.height;
-        colors[i] = GetTarget(D.colors, c.address, f, w, h, false);
+        colors[i] = GetTarget(D.colors, c.address, f, w, h, false, c.num_samples);
         if (!colors[i]) continue;
         cfmt[i] = f;
         ncolor++;
@@ -1370,7 +1415,10 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         const uint32_t w = rs.depth.extent_width ? rs.depth.extent_width : rs.depth.pitch;
         const uint32_t h = rs.depth.extent_height ? rs.depth.extent_height : rs.depth.height;
         const uint64_t a = rs.depth.z_write_address ? rs.depth.z_write_address : rs.depth.z_read_address;
-        depth = GetTarget(D.depths, a, dfmt, w, h, true);
+        uint32_t dsamples = rs.depth.num_samples;
+        for (uint32_t i = 0; i < 8; ++i)
+            if (colors[i]) { dsamples = colors[i]->samples; break; }
+        depth = GetTarget(D.depths, a, dfmt, w, h, true, dsamples);
         if (depth) {
             area_w = std::min(area_w, w);
             area_h = std::min(area_h, h);
@@ -1552,6 +1600,10 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     pd.rs = &rs;
     for (int i = 0; i < 8; ++i) pd.color[i] = cfmt[i];
     pd.depth = dfmt;
+    pd.samples = 1;
+    for (uint32_t i = 0; i < 8; ++i)
+        if (colors[i]) { pd.samples = colors[i]->samples; break; }
+    if (pd.samples == 1 && depth) pd.samples = depth->samples;
     VkPipelineLayout layout = GetPipelineLayout(vs->dsl, ps ? ps->dsl : EmptyLayout());
     VkPipeline pipe = GetPipeline(pd, layout);
     if (!pipe) {
@@ -1689,7 +1741,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     }
     bool srgb = false;
     const ps4gnm::RowFmt rf = t ? RowFmtOf(t->fmt, &srgb) : ps4gnm::RowFmt::Unknown;
-    if (!t || rf == ps4gnm::RowFmt::Unknown) return false;
+    if (!t || rf == ps4gnm::RowFmt::Unknown || t->samples != 1) return false;
     const uint32_t w = std::min(width, t->w), h = std::min(height, t->h);
     const uint32_t bpe = ps4gnm::RowFmtBytes(rf);
     const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * bpe;
@@ -1733,7 +1785,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 Target* o = kv.second.get();
                 bool osrgb = false;
                 const ps4gnm::RowFmt orf = RowFmtOf(o->fmt, &osrgb);
-                if (o == t || orf == ps4gnm::RowFmt::Unknown || shown++ >= 6) continue;
+                if (o == t || orf == ps4gnm::RowFmt::Unknown || o->samples != 1 || shown++ >= 6) continue;
                 const uint32_t obpe = ps4gnm::RowFmtBytes(orf);
                 const VkDeviceSize obytes = (VkDeviceSize)o->w * o->h * obpe;
                 if (g_readback.size < obytes) {
