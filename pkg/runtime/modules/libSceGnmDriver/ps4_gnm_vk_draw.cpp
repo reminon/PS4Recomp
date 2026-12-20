@@ -637,6 +637,14 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
 
     // A render target of this renderer at that address.
     if (Target* t = FindColorTarget(img.address)) {
+        static int logged_tg;
+        if (logged_tg++ < 12)
+            DLOG("sampling 0x%llx %ux%u type %u samples %u fmt %d: target is %ux%u fmt %d -> %s\n", (unsigned long long)img.address, img.width,
+                 img.height, (unsigned)img.type, img.num_samples, (int)VkFromMtlPixelFormat(img.pixel.mtl_format), t->w, t->h, (int)t->fmt,
+                 t->w == img.width && t->h == img.height && img.type == ps4gnm::ImageType::Color2D && img.num_samples == 1 &&
+                         VkFromMtlPixelFormat(img.pixel.mtl_format) == t->fmt
+                     ? "uses the target"
+                     : "does NOT match (guest memory copy used)");
         if (t->w == img.width && t->h == img.height && img.type == ps4gnm::ImageType::Color2D && img.num_samples == 1) {
             const VkFormat fmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
             const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle));
@@ -743,6 +751,15 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
         vkCmdCopyBufferToImage(cmd, st.buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(),
                                regions.data());
         ImgBarrier(cmd, t->img, asp, levels, arr, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        {
+            uint64_t nzb = 0;
+            for (size_t i = 0; i < lin.size(); ++i) nzb += lin[i] != 0;
+            static int logged_up;
+            if (logged_up++ < 40)
+                DLOG("texture 0x%llx %ux%ux%u fmt %d levels %u layers %u tile %u: %llu of %zu detiled bytes non-zero\n",
+                     (unsigned long long)img.address, img.width, img.height, img.depth, (int)fmt, levels, layers, (unsigned)img.tile_mode,
+                     (unsigned long long)nzb, lin.size());
+        }
         D.tex_uploads++;
         slot = std::move(t);
     }
@@ -1710,6 +1727,44 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
             }
             DLOG("present #%llu: %llu of %u pixels not black (brightest channel %u), target format %d, %llu draws drawn so far\n",
                  (unsigned long long)n, (unsigned long long)nz, w * h, (unsigned)mx, (int)t->fmt, (unsigned long long)D.drawn);
+            // the other color targets, to see where the picture is made
+            int shown = 0;
+            for (auto& kv : D.colors) {
+                Target* o = kv.second.get();
+                bool osrgb = false;
+                const ps4gnm::RowFmt orf = RowFmtOf(o->fmt, &osrgb);
+                if (o == t || orf == ps4gnm::RowFmt::Unknown || shown++ >= 6) continue;
+                const uint32_t obpe = ps4gnm::RowFmtBytes(orf);
+                const VkDeviceSize obytes = (VkDeviceSize)o->w * o->h * obpe;
+                if (g_readback.size < obytes) {
+                    FreeChunk(g_readback);
+                    if (!MakeHostBuffer(obytes + (obytes >> 2), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_readback)) break;
+                }
+                VkCommandBuffer c2 = Cmd();
+                EndPass(c2);
+                VkBufferImageCopy r2{};
+                r2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r2.imageExtent = {o->w, o->h, 1};
+                vkCmdCopyImageToBuffer(c2, o->img, VK_IMAGE_LAYOUT_GENERAL, g_readback.buf, 1, &r2);
+                VkMemoryBarrier mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                mb2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                mb2.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(c2, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb2, 0, nullptr, 0, nullptr);
+                ps4draw::Flush(true);
+                std::vector<uint8_t> px((size_t)o->w * 4);
+                uint64_t onz = 0;
+                uint8_t omx = 0;
+                for (uint32_t y = 0; y < o->h; ++y) {
+                    ps4gnm::ConvertRow(orf, g_readback.map + (size_t)y * o->w * obpe, px.data(), o->w);
+                    for (size_t i = 0; i < px.size(); i += 4) {
+                        const uint8_t m = std::max({px[i], px[i + 1], px[i + 2]});
+                        onz += m != 0;
+                        omx = std::max(omx, m);
+                    }
+                }
+                DLOG("  target 0x%llx %ux%u fmt %d: %llu pixels not black (brightest %u)\n", (unsigned long long)o->addr, o->w, o->h,
+                     (int)o->fmt, (unsigned long long)onz, (unsigned)omx);
+            }
         }
     }
     ps4_metal_screen_present_frame(bgra.data(), (size_t)w * 4, (int)w, (int)h);
