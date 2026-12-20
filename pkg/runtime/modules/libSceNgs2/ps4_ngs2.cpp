@@ -935,6 +935,9 @@ static void ClearCustomDelays(Voice& v) {
 
 static void EndVoice(Voice& v) {
     if (v.rack->kind == RackKind::Sampler) TraceSampler(v, "end");
+    if (v.rack->kind == RackKind::Sampler && (v.state & StatePlaying))
+        NGS2_WARN(120, "voice 0x%llx ends: decoder=%u queued=%u\n", (unsigned long long)v.handle, (unsigned)v.sampler.decoder,
+                  v.sampler.count);
     v.sampler.trace_active = false;
     v.state = 0;
     v.envelope_finished = false;
@@ -2549,6 +2552,13 @@ static void ApplyEvent(Voice& v, uint32_t event) {
             fprintf(stderr, "[ngs2-trace] voice 0x%llx rack 0x%llx play: decoder=%u channels=%u queued=%u\n",
                     (unsigned long long)v.handle, (unsigned long long)v.rack->handle, (unsigned)s.decoder,
                     v.channels, s.count);
+        }
+        if (v.rack->kind == RackKind::Sampler) {
+            const Sampler& sm = v.sampler;
+            const QueuedBlock* q0 = sm.count ? &sm.queue[sm.head % MaxQueuedBlocks] : nullptr;
+            NGS2_WARN(120, "voice 0x%llx play: decoder=%u channels=%u queued=%u first block %u bytes, %u samples, %u repeats; pitch %.3f\n",
+                      (unsigned long long)v.handle, (unsigned)sm.decoder, v.channels, sm.count, q0 ? q0->block.dataSize : 0,
+                      q0 ? q0->block.numSamples : 0, q0 ? q0->block.numRepeats : 0, (double)sm.pitch);
         }
         v.state = StateInUse | StatePlaying;
         break;

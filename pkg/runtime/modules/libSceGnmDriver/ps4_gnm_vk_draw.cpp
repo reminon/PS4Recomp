@@ -168,11 +168,12 @@ DrawState D;
 // ---- Helpers --------------------------------------------------------------------------------------
 
 // Time spent inside the draw path, split by part; printed with the draw stats.
+enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfParts };
+const char* const kProfName[kProfParts] = {"whole draw call", "texture change hash", "guest buffer copy", "flat buffer build",
+                                           "shader lookup", "descriptor binding (all of it)", "pipeline lookup", "texture view lookup"};
 struct Prof {
-    uint64_t ns[6] = {}, calls[6] = {}, bytes[6] = {};
+    uint64_t ns[kProfParts] = {}, calls[kProfParts] = {}, bytes[kProfParts] = {};
 };
-enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfPipe, kProfUpload };
-const char* const kProfName[6] = {"whole draw call", "texture change hash", "guest buffer copy", "flat buffer build", "pipeline/shader lookup", "texture upload"};
 Prof g_prof;
 struct ProfScope {
     ProfPart p;
@@ -1247,7 +1248,10 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
         VkImageView v;
         bool tgt = false;
         if (gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), ts))
-            v = SampledView(b, ts, &tgt);
+            {
+                ProfScope prof(kProfSampled);
+                v = SampledView(b, ts, &tgt);
+            }
         else
             v = DummyView(ViewTypeOf(b.view_type, b.is_array));
         if (!v) {
@@ -1482,7 +1486,11 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     uint32_t vs_ud[16], ps_ud[16];
     gcn_stage_from_regs(regs, 0x10000, GCN_HW_VS, &vs_addr, vs_ud);
     gcn_stage_from_regs(regs, 0x10000, GCN_HW_PS, &ps_addr, ps_ud);
-    Shader* vs = GetShader(GCN_HW_VS, GCN_SW_VERTEX, vs_rt, vs_addr, vs_ud);
+    Shader* vs;
+    {
+        ProfScope prof(kProfShader);
+        vs = GetShader(GCN_HW_VS, GCN_SW_VERTEX, vs_rt, vs_addr, vs_ud);
+    }
     if (!vs || !vs->usable) {
         NoteSkip(kSkipVs, vs ? vs->why : "unavailable", vs_addr);
         return true;
@@ -1495,6 +1503,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             for (int k = 0; k < 4; ++k) ps_rt.fs.color_buffers[i].swizzle[k] = (uint8_t)rs.color[i].export_swizzle[(uint32_t)k];
         }
         if (!rs.ds.depth_test && !rs.ds.stencil_test) ps_rt.fs.mrtz_mask &= ~1u;
+        ProfScope prof(kProfShader);
         ps = GetShader(GCN_HW_PS, GCN_SW_FRAGMENT, ps_rt, ps_addr, ps_ud);
         if (!ps || !ps->usable) {
             NoteSkip(kSkipPs, ps ? ps->why : "unavailable", ps_addr);
@@ -1612,8 +1621,11 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
 
     // ---- resources of the stages
     StageOut vso, pso;
-    if (!BindStage(vs, vs_ud, regs, &vso)) return true;
-    if (ps && !BindStage(ps, ps_ud, regs, &pso)) return true;
+    {
+        ProfScope prof(kProfBind);
+        if (!BindStage(vs, vs_ud, regs, &vso)) return true;
+        if (ps && !BindStage(ps, ps_ud, regs, &pso)) return true;
+    }
     if (vso.samples_target || pso.samples_target) {
         if (D.written_since_barrier) {
             EndPass(cmd);
@@ -1632,7 +1644,11 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         if (colors[i]) { pd.samples = colors[i]->samples; break; }
     if (pd.samples == 1 && depth) pd.samples = depth->samples;
     VkPipelineLayout layout = GetPipelineLayout(vs->dsl, ps ? ps->dsl : EmptyLayout());
-    VkPipeline pipe = GetPipeline(pd, layout);
+    VkPipeline pipe;
+    {
+        ProfScope prof(kProfPipe);
+        pipe = GetPipeline(pd, layout);
+    }
     if (!pipe) {
         NoteSkip(kSkipPipeline, "pipeline", vs_addr);
         return true;
@@ -1923,7 +1939,7 @@ void PrintDrawStats() {
             any = true;
         }
     fprintf(stderr, "%s\n", any ? "" : " none");
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < kProfParts; ++i)
         if (g_prof.calls[i])
             DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,
                  (unsigned long long)g_prof.calls[i], g_prof.ns[i] / 1e3 / g_prof.calls[i], g_prof.bytes[i] / 1048576.0);
