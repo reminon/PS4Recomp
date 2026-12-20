@@ -4,7 +4,9 @@
  *
  * Walks the PM4 streams submitted through libSceGnmDriver (graphics DCB/CCB and the compute
  * rings), maintains the Liverpool register file, executes CP DMA, writes fences/labels and raises
- * interrupts. Draws and dispatches are executed natively on Metal by ps4_gnm_draw.mm.
+ * interrupts. Draws and dispatches go to the platform renderer through the ps4draw interface
+ * (ps4_gnm_draw.h): ps4_gnm_draw.mm on Metal (macOS), the Vulkan renderer on Android. This file
+ * is plain C++ and shared by both.
  *
  * Packet handling follows shadPS4 src/video_core/amdgpu/liverpool.cpp (ProcessGraphics,
  * ProcessCeUpdate, ProcessCompute) and pm4_cmds.h.
@@ -12,7 +14,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#import <Foundation/Foundation.h>
+#include "ps4_autorelease.h"
+#include "ps4_platform.h"
 
 #include <functional>
 #include <thread>
@@ -152,7 +155,7 @@ static inline void *GuestMemPtr(GuestContext *ctx, uint64_t addr, size_t len) {
 
 static inline uint64_t GpuClock64() {
     // shadPS4 reports nanoseconds for GpuClock64 / PerfCounter.
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return ps4_host_uptime_ns();
 }
 
 // Performs the memory write selected by data_sel. Returns true if a write happened.
@@ -211,8 +214,8 @@ static void SyncGpu(int reason = 7) {
 static std::atomic<uint64_t> g_cp_ns{0};
 extern "C" uint64_t ps4_gnm_take_cp_ns(void) { return g_cp_ns.exchange(0); }
 struct CpTimer {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    ~CpTimer() { g_cp_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed); }
+    uint64_t t0 = ps4_host_uptime_ns();
+    ~CpTimer() { g_cp_ns.fetch_add(ps4_host_uptime_ns() - t0, std::memory_order_relaxed); }
 };
 extern "C" void ps4_gnm_print_sync_stats(void) {
     fprintf(stderr, "[ps4-gnm] GPU syncs by reason:");
@@ -1411,7 +1414,7 @@ static void StartGfxWatchdog();
 static void RunComputeQueue(uint32_t slot, bool force) {
     ComputeQueueState &q = g_cq[slot];
     const uint64_t timeouts = q.timeouts;
-    const bool stopped = q.Run(force, clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+    const bool stopped = q.Run(force, ps4_host_uptime_ns(),
                                [](ComputeSubmit &sub, bool skip) { return ProcessComputePackets(sub, skip); });
     g_cq_timeouts += q.timeouts - timeouts;
     if (stopped) {
@@ -1426,7 +1429,7 @@ static void RunComputeQueue(uint32_t slot, bool force) {
 // Continues suspended compute queues whose wait is satisfied (or timed out). Called with
 // g_state.mutex held.
 static void ResumeComputeQueues() {
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t now = ps4_host_uptime_ns();
     for (uint32_t slot = 0; slot < kMaxComputeQueues; ++slot) {
         ComputeQueueState &q = g_cq[slot];
         if (!q.Suspended()) continue;
@@ -1536,7 +1539,7 @@ static void RunGfxQueue(bool force) {
         }
         if (!ProcessGfxPackets(ctx, g_gfx.cur)) {
             if (!g_gfx.suspended_at) {
-                g_gfx.suspended_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                g_gfx.suspended_at = ps4_host_uptime_ns();
                 g_gfx.suspends++;
                 const GfxStream::Frame &wf = g_gfx.cur.frames.back();
                 g_gfx.flip_wait = ps4_videoout_is_flip_label(WaitPollAddress(&wf.words[wf.pc]));
@@ -1570,7 +1573,7 @@ static void ResumeGfxQueue() {
     const uint32_t payload_dw = ((f.words[f.pc] >> 16) & 0x3FFF) + 1;
     const bool ready = WaitRegMemReady(g_gfx.cur_sub.ctx, &f.words[f.pc + 1], payload_dw);
     const uint64_t limit_ms = g_gfx.flip_wait ? kFlipWaitLimitMs : kGfxWaitLimitMs;
-    const uint64_t waited_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g_gfx.suspended_at;
+    const uint64_t waited_ns = ps4_host_uptime_ns() - g_gfx.suspended_at;
     const bool timed_out = waited_ns > limit_ms * 1000000ull;
     if (!ready && !timed_out) return;
     if (!ready && g_gfx.flip_wait) {
@@ -1615,7 +1618,7 @@ static void StopGfxWatchdog() {
     pthread_cond_broadcast(&g_wake_cv);
     const struct timespec s2 = {2, 0};
     while (!g_watchdog_stopped)
-        if (pthread_cond_timedwait_relative_np(&g_watchdog_stopped_cv, &g_wake_mu, &s2) == ETIMEDOUT) {
+        if (ps4_cond_timedwait_rel(&g_watchdog_stopped_cv, &g_wake_mu, &s2) == ETIMEDOUT) {
             fprintf(stderr, "[ps4-gnm] exit: the queue wait thread did not end within 2 s\n");
             break;
         }
@@ -1632,7 +1635,7 @@ static void StartGfxWatchdog() {
             pthread_mutex_lock(&g_wake_mu);
             if (!g_wake_pending) {
                 const struct timespec ms1 = {0, 1000000};
-                pthread_cond_timedwait_relative_np(&g_wake_cv, &g_wake_mu, &ms1);
+                ps4_cond_timedwait_rel(&g_wake_cv, &g_wake_mu, &ms1);
             }
             g_wake_pending = false;
             if (g_watchdog_exit) {
@@ -1644,7 +1647,8 @@ static void StartGfxWatchdog() {
             pthread_mutex_unlock(&g_wake_mu);
             std::scoped_lock lock(g_state.mutex);
             if ((g_gfx.active && g_gfx.suspended_at) || AnyComputeSuspended()) {
-                @autoreleasepool {
+                {
+        ps4gnm::AutoreleasePool pool;
                     PumpQueues();
                     ps4draw::WaitKernelCompiles();
                 }
@@ -1700,7 +1704,8 @@ int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t 
     CpTimer cp_timer;
     const uint32_t slot = queue_slot % kMaxComputeQueues;
     ComputeQueueState &q = g_cq[slot];
-    @autoreleasepool {
+    {
+        ps4gnm::AutoreleasePool pool;
         ComputeSubmit sub;
         sub.ctx = ctx;
         sub.pipe_id = pipe_id;
@@ -1751,7 +1756,8 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
         }
     }
 
-    @autoreleasepool {
+    {
+        ps4gnm::AutoreleasePool pool;
         for (uint32_t b = 0; b < count; b++) {
             GfxSubmit sub;
             sub.ctx = ctx;
@@ -1827,9 +1833,9 @@ void ps4_gnm_metal_wait_gpu_idle(void) {
 // ps4_host_quit: the capture is written under the CP lock (no pass is then half recorded). The
 // lock is waited for at most timeout_s: a queue stuck holding it must not block the quit.
 extern "C" void ps4_gnm_capture_save_for_quit(double timeout_s) {
-    const double t0 = CFAbsoluteTimeGetCurrent();
+    const double t0 = ((double)ps4_host_uptime_ns() * 1e-9);
     while (!g_state.mutex.try_lock()) {
-        if (CFAbsoluteTimeGetCurrent() - t0 > timeout_s) {
+        if (((double)ps4_host_uptime_ns() * 1e-9) - t0 > timeout_s) {
             fprintf(stderr, "[gnm-capture] quit: CP lock busy for %.1f s; capture not written\n", timeout_s);
             return;
         }
@@ -1844,11 +1850,4 @@ void ps4_gnm_metal_destroy(void) {
     ps4draw::Shutdown();
 }
 
-// CPU fallback for presentation: detile a VideoOut buffer into BGRA8 (tiling_mode 0 = tiled).
-extern "C" int ps4_gnm_read_display_cpu(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height,
-                                        uint32_t pitch, uint32_t tiling_mode, uint32_t pixel_format,
-                                        uint8_t *out_bgra) {
-    if (!ctx || !out_bgra) return 0;
-    return ps4gnm::ReadVideoOutBufferBGRA8(ctx->mem_base, ctx->mem_size, addr, width, height, pitch,
-                                           tiling_mode == 0, pixel_format, out_bgra, width * 4) ? 1 : 0;
-}
+// ps4_gnm_read_display_cpu (the CPU fallback for presentation) is in ps4_gnm_surface.cpp.

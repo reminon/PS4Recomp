@@ -32,6 +32,7 @@ import (
 	"ps4-recomp/pkg/lifter"
 	recompruntime "ps4-recomp/pkg/runtime"
 	"ps4-recomp/pkg/sfo"
+	"ps4-recomp/pkg/target"
 	"ps4-recomp/pkg/thirdparty"
 )
 
@@ -52,6 +53,8 @@ type Config struct {
 	Asan          bool
 	// Debug compiles with debug info (-g), keeps local symbols in the link and writes a .dSYM.
 	Debug bool
+	// Target is the platform the generated assembly is spelled for; the zero value is macOS.
+	Target target.Target
 	// TSO: acquire loads and release stores for non-stack guest memory (x86 memory ordering).
 	TSO bool
 	// JSON emits progress as JSON lines on stdout; the human log goes to stderr.
@@ -101,6 +104,7 @@ Options:
       -asan               Compile with AddressSanitizer and LeakSanitizer (default: false)
   -g, -debug              Debug symbols: clang -g, local symbols kept, .dSYM next to the binary (default: false)
       -json               Emit progress as JSON lines on stdout (the log goes to stderr)
+      -target <name>      Output platform: darwin-arm64 (default) or android-arm64
       -tso                x86 memory ordering: acquire/release for non-stack guest memory (default: true)
       -patches <xml>      shadPS4-format patch XML to apply to the executable before analysis
       -patch <name>       Name of a patch set in -patches to apply (repeatable)
@@ -120,6 +124,7 @@ func normalizeArgs(args []string) ([]string, []string) {
 		"-app-dir": true, "--app-dir": true,
 		"-patches": true, "--patches": true,
 		"-patch": true, "--patch": true,
+		"-target": true, "--target": true,
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -182,6 +187,14 @@ func ParseArgs(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.Asan, "asan", false, "Compile with AddressSanitizer and LeakSanitizer")
 	fs.BoolVar(&cfg.Debug, "debug", false, "Compile with debug symbols and write a .dSYM")
 	fs.BoolVar(&cfg.Debug, "g", false, "Compile with debug symbols (short)")
+	fs.Func("target", "Output platform: "+strings.Join(target.Names(), ", "), func(v string) error {
+		t, err := target.Parse(v)
+		if err != nil {
+			return err
+		}
+		cfg.Target = t
+		return nil
+	})
 	fs.BoolVar(&cfg.TSO, "tso", cfg.TSO, "x86 memory ordering: acquire/release for non-stack guest memory")
 	fs.BoolVar(&cfg.JSON, "json", false, "Emit progress as JSON lines on stdout")
 	fs.StringVar(&cfg.PatchFile, "patches", "", "shadPS4-format patch XML applied before analysis")
@@ -237,6 +250,10 @@ func ParseArgs(args []string) (*Config, error) {
 
 	if cfg.ElfPath == "" {
 		return nil, fmt.Errorf("no input PS4 ELF binary specified\n%s", usageText)
+	}
+
+	if !cfg.Target.IsMachO() && cfg.Compile {
+		return nil, fmt.Errorf("compiling for %s is not implemented yet: pass -compile=false to emit the assembly only", cfg.Target)
 	}
 
 	// Auto-detect AppDir (directory containing game files/assets if omitted)
@@ -508,7 +525,7 @@ func Execute(args []string) (err error) {
 	thirdPartyOutDir := filepath.Join(cfg.OutDir, "3rdparty")
 	register3rdPartyDir(thirdPartyOutDir)
 
-	gcnInc, gcnLib := findGcnRecompiler()
+	gcnInc, gcnLib := findGcnRecompilerLib(gcnLibraryName(cfg.Target))
 	spirvInc, _ := findSpirvCross()
 	atracInc, atracLib, atracSrcs := findLibAtrac9()
 	minimp3Inc := findMinimp3()
@@ -518,7 +535,7 @@ func Execute(args []string) (err error) {
 		if err := thirdparty.Extract(thirdPartyOutDir); err != nil {
 			return fmt.Errorf("failed to extract embedded 3rdparty libraries: %w", err)
 		}
-		gcnInc, gcnLib = findGcnRecompiler()
+		gcnInc, gcnLib = findGcnRecompilerLib(gcnLibraryName(cfg.Target))
 		spirvInc, _ = findSpirvCross()
 		atracInc, atracLib, atracSrcs = findLibAtrac9()
 		minimp3Inc = findMinimp3()
@@ -562,6 +579,7 @@ func Execute(args []string) (err error) {
 	l := lifter.NewArm64Lifter(knownFuncs)
 	l.SetTSO(cfg.TSO)
 	em := emitter.NewAsmEmitter(loaded, d, l, bindings)
+	em.SetTarget(cfg.Target)
 	em.AppDir = cfg.AppDir
 	em.CopyResources = cfg.CopyResources
 	em.Modules = moduleInfos
@@ -624,6 +642,9 @@ func Execute(args []string) (err error) {
 
 	// Step 4: Compile with Clang
 	targetBin := filepath.Join(cfg.OutDir, "ps4_app")
+	if !cfg.Target.IsMachO() {
+		targetBin = filepath.Join(cfg.OutDir, "libps4_app.so")
+	}
 	appBundle := ""
 	if cfg.Compile {
 		stepStart = time.Now()
@@ -634,7 +655,7 @@ func Execute(args []string) (err error) {
 		}
 		logf("[ps4-recomp] [4/4] Compiling native ARM64 binary with clang (-O%s%s, %d workers)...\n",
 			cfg.OptLevel, debugNote, cfg.Jobs)
-		if err := compileParallel(ctx, cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.Jobs, cfg.OptLevel, cfg.Asan, cfg.Debug, func(done, total int64) {
+		if err := compileParallel(ctx, cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.Target, cfg.Jobs, cfg.OptLevel, cfg.Asan, cfg.Debug, func(done, total int64) {
 			ev.Progress("compile", done, total, "files", "compiling")
 		}); err != nil {
 			return fmt.Errorf("compilation failed: %w", err)
@@ -660,7 +681,7 @@ func Execute(args []string) (err error) {
 		}
 	} else {
 		logln("[ps4-recomp] [4/4] Clang compilation skipped (--compile=false). Generating build.ninja...")
-		if err := generateNinjaBuild(cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.OptLevel, cfg.Asan, cfg.Debug); err != nil {
+		if err := generateNinjaBuild(cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.Target, cfg.OptLevel, cfg.Asan, cfg.Debug); err != nil {
 			logf("             Warning: failed to generate build.ninja: %v\n", err)
 		} else {
 			logf("             Generated %s\n", filepath.Join(cfg.OutDir, "build.ninja"))
@@ -692,9 +713,31 @@ func finishBuild(ctx context.Context, ev *events.Writer, cfg *Config, targetBin,
 	return nil
 }
 
-func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, optLevel string, asan, debug bool) error {
-	ftCflags, ftLibs := findFreeType()
-	ffCflags, ffLibs := findFFmpeg()
+func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, tgt target.Target, optLevel string, asan, debug bool) error {
+	cc, cxx := "clang", "clang++"
+	var ftCflags, ftLibs, ffCflags, ffLibs, commonLibs []string
+	if tgt.IsMachO() {
+		ftCflags, ftLibs = findFreeType()
+		ffCflags, ffLibs = findFFmpeg()
+	} else {
+		// The host's FreeType and FFmpeg are not Android libraries, and Cocoa and Metal sources
+		// do not build there; the NDK clang wrappers carry the target. The Android libraries are
+		// the cross-built ones under the Android prefix.
+		if deps := findAndroidDeps(); deps != nil {
+			ftCflags, ftLibs = deps.FreeTypeCflags, deps.FreeTypeLibs
+			ffCflags, ffLibs = deps.FFmpegCflags, deps.FFmpegLibs
+			commonLibs = deps.CommonLibs
+		}
+		ndk, err := locateAndroidNDK()
+		if err != nil {
+			return err
+		}
+		cc, cxx = ninjaShellArgs([]string{ndk.CC}), ninjaShellArgs([]string{ndk.CXX})
+		cFiles = slices.DeleteFunc(slices.Clone(cFiles), func(f string) bool {
+			ext := filepath.Ext(f)
+			return ext == ".m" || ext == ".mm"
+		})
+	}
 
 	var sb strings.Builder
 	sb.WriteString("ninja_required_version = 1.5\n\n")
@@ -729,7 +772,9 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 	if debug {
 		cflags = append(cflags, debugCFlags...)
 	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+	if !tgt.IsMachO() {
+		cflags = append(androidCFlags(hasAsm), cflags...)
+	} else if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
 		darwinFlags := []string{"-target", "arm64-apple-darwin", "-mcpu=apple-m1"}
 		if hasAsm {
 			darwinFlags = append(darwinFlags, "-DRECOMP_ARM64_ASM=1")
@@ -739,41 +784,26 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 
 	fmt.Fprintf(&sb, "cflags = %s\n\n", ninjaShellArgs(append(cflags, incFlags...)))
 
-	sb.WriteString("rule compile_c\n")
-	sb.WriteString("  command = clang -MD -MF $out.d $cflags -c $in -o $out\n")
-	sb.WriteString("  depfile = $out.d\n")
-	sb.WriteString("  deps = gcc\n")
-	sb.WriteString("  description = CC $in\n\n")
-
-	sb.WriteString("rule compile_s\n")
-	sb.WriteString("  command = clang -MD -MF $out.d $cflags -c $in -o $out\n")
-	sb.WriteString("  depfile = $out.d\n")
-	sb.WriteString("  deps = gcc\n")
-	sb.WriteString("  description = AS $in\n\n")
-
-	sb.WriteString("rule compile_m\n")
-	sb.WriteString("  command = clang -MD -MF $out.d $cflags -fobjc-arc -c $in -o $out\n")
-	sb.WriteString("  depfile = $out.d\n")
-	sb.WriteString("  deps = gcc\n")
-	sb.WriteString("  description = OBJC $in\n\n")
-
-	sb.WriteString("rule compile_mm\n")
-	sb.WriteString("  command = clang++ -MD -MF $out.d $cflags -fobjc-arc -std=c++17 -c $in -o $out\n")
-	sb.WriteString("  depfile = $out.d\n")
-	sb.WriteString("  deps = gcc\n")
-	sb.WriteString("  description = OBJCXX $in\n\n")
-
-	sb.WriteString("rule compile_cpp\n")
-	sb.WriteString("  command = clang++ -MD -MF $out.d $cflags -std=c++17 -c $in -o $out\n")
-	sb.WriteString("  depfile = $out.d\n")
-	sb.WriteString("  deps = gcc\n")
-	sb.WriteString("  description = CXX $in\n\n")
+	rule := func(name, compiler, extra, desc string) {
+		fmt.Fprintf(&sb, "rule %s\n  command = %s -MD -MF $out.d $cflags %s-c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = %s $in\n\n", name, compiler, extra, desc)
+	}
+	rule("compile_c", cc, "", "CC")
+	rule("compile_s", cc, "", "AS")
+	if tgt.IsMachO() {
+		rule("compile_m", cc, "-fobjc-arc ", "OBJC")
+		rule("compile_mm", cxx, "-fobjc-arc -std=c++17 ", "OBJCXX")
+	}
+	rule("compile_cpp", cxx, "-std=c++17 ", "CXX")
 
 	var ldflags []string
 	if asan {
 		ldflags = append(ldflags, "-fsanitize=address,undefined")
 	}
-	if runtime.GOOS == "darwin" {
+	if !tgt.IsMachO() {
+		ldflags = append(ldflags, androidLDFlags(debug)...)
+		// AAudio carries the runtime's audio output and capture.
+		ldflags = append(ldflags, "-laaudio")
+	} else if runtime.GOOS == "darwin" {
 		ldflags = append(ldflags, "-target", "arm64-apple-darwin", "-Wl,-dead_strip")
 		if !debug {
 			ldflags = append(ldflags, "-Wl,-x")
@@ -788,26 +818,37 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 		ldflags = append(ldflags, "-lpthread", "-lm")
 	}
 	var staticLibs []string // the link's implicit inputs: a rebuilt library relinks the game
-	if _, gcnLib := findGcnRecompiler(); gcnLib != "" {
-		ldflags = append(ldflags, gcnLib)
-		staticLibs = append(staticLibs, gcnLib)
+	// SPIRV-Cross (the SPIR-V to MSL step) is a macOS dependency: on Android the translator's SPIR-V
+	// goes to Vulkan, and its library is the cross-build of scripts/build-android-gcn.sh.
+	if !tgt.IsMachO() {
+		if _, gcnLib := findGcnRecompilerLib(gcnLibraryName(tgt)); gcnLib != "" {
+			ldflags = append(ldflags, gcnLib)
+			staticLibs = append(staticLibs, gcnLib)
+		}
 	}
-	_, spirvLib := findSpirvCross()
-	if spirvLib != "" {
-		ldflags = append(ldflags, spirvLib, "-lc++")
-		staticLibs = append(staticLibs, spirvLib)
-	}
-	_, atracLib, _ := findLibAtrac9()
-	if atracLib != "" {
-		ldflags = append(ldflags, atracLib)
-		staticLibs = append(staticLibs, atracLib)
+	if tgt.IsMachO() {
+		if _, gcnLib := findGcnRecompiler(); gcnLib != "" {
+			ldflags = append(ldflags, gcnLib)
+			staticLibs = append(staticLibs, gcnLib)
+		}
+		_, spirvLib := findSpirvCross()
+		if spirvLib != "" {
+			ldflags = append(ldflags, spirvLib, "-lc++")
+			staticLibs = append(staticLibs, spirvLib)
+		}
+		_, atracLib, _ := findLibAtrac9()
+		if atracLib != "" {
+			ldflags = append(ldflags, atracLib)
+			staticLibs = append(staticLibs, atracLib)
+		}
 	}
 	ldflags = append(ldflags, ftLibs...)
 	ldflags = append(ldflags, ffLibs...)
+	ldflags = append(ldflags, commonLibs...)
 
 	fmt.Fprintf(&sb, "ldflags = %s\n\n", ninjaShellArgs(ldflags))
 	sb.WriteString("rule link_bin\n")
-	sb.WriteString("  command = clang $in $ldflags -o $out\n")
+	fmt.Fprintf(&sb, "  command = %s $in $ldflags -o $out\n", cc)
 	sb.WriteString("  description = LINK $out\n\n")
 
 	var objFiles []string
@@ -946,7 +987,7 @@ func ninjaLinkBuild(target string, objs, libs []string) string {
 // compileParallel compiles cFiles and links targetBin. progress, when non-nil, is called with
 // the number of files compiled so far and the total, as files complete. When ctx ends, the
 // running ninja or clang process groups are stopped and errBuildCancelled is returned.
-func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, numWorkers int, optLevel string, asan, debug bool, progress func(done, total int64)) error {
+func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, tgt target.Target, numWorkers int, optLevel string, asan, debug bool, progress func(done, total int64)) error {
 	ftCflags, ftLibs := findFreeType()
 	if len(ftCflags)+len(ftLibs) == 0 {
 		logln("             FreeType: not found")
@@ -962,7 +1003,7 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	// Try building with Ninja first if available
 	if ninjaPath := findNinja(); ninjaPath != "" {
 		logf("             ninja: %s\n", ninjaPath)
-		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, optLevel, asan, debug); err != nil {
+		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, tgt, optLevel, asan, debug); err != nil {
 			logf("             ninja: cannot write build.ninja (%v); compiling with clang directly\n", err)
 		} else {
 			err := runNinja(ctx, ninjaPath, outDir, numWorkers, progress)
@@ -2086,6 +2127,20 @@ func register3rdPartyDir(dir string) {
 // shader_recompiler packaged in 3rdparty/gcn-recompiler): include dir and the
 // prebuilt static library.
 func findGcnRecompiler(extraDirs ...string) (string, string) {
+	return findGcnRecompilerLib("libgcn_recompiler.a", extraDirs...)
+}
+
+// gcnLibraryName is the file name of the translator library built for target tgt, in the
+// gcn-recompiler directory.
+func gcnLibraryName(tgt target.Target) string {
+	if tgt.IsMachO() {
+		return "libgcn_recompiler.a"
+	}
+	return "libgcn_recompiler_android_arm64.a"
+}
+
+// findGcnRecompilerLib is findGcnRecompiler for the library file `name`.
+func findGcnRecompilerLib(name string, extraDirs ...string) (string, string) {
 	var candidates []string
 	addCandidate := func(base string) {
 		candidates = append(candidates,
@@ -2126,7 +2181,7 @@ func findGcnRecompiler(extraDirs ...string) (string, string) {
 		}
 	}
 	for _, dir := range candidates {
-		libPath := filepath.Join(dir, "libgcn_recompiler.a")
+		libPath := filepath.Join(dir, name)
 		if _, err := os.Stat(libPath); err == nil {
 			absInc, _ := filepath.Abs(filepath.Join(dir, "include"))
 			absLib, _ := filepath.Abs(libPath)

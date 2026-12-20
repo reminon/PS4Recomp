@@ -3,6 +3,7 @@
 // libSceNet after shadPS4 libraries/net/net.cpp and net_kernel.cpp. See ps4_net.h.
 
 #include "ps4_net.h"
+#include "ps4_platform.h"
 #include "ps4_hle_stub.h"
 #include "ps4_kernel_sys.h"
 #include "ps4_net_core.h"
@@ -329,10 +330,16 @@ static int32_t write_int(GuestContext *ctx, int64_t value, void *optval, uint32_
     return 0;
 }
 
-// The PS4 spells IP_DONTFRAG as an option of its own; macOS has IP_DONTFRAG as well.
+// The PS4 spells IP_DONTFRAG as an option of its own; macOS has IP_DONTFRAG as well, Linux sets
+// the path-MTU discovery mode.
 static int set_host_dont_fragment(int32_t s, bool enable) {
+#if defined(__APPLE__)
     const int value = enable ? 1 : 0;
     return (int)-ps4_net_socket_set_host_option(s, IPPROTO_IP, IP_DONTFRAG, &value, sizeof(value));
+#else
+    const int value = enable ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+    return (int)-ps4_net_socket_set_host_option(s, IPPROTO_IP, IP_MTU_DISCOVER, &value, sizeof(value));
+#endif
 }
 
 static bool is_bound(int32_t s) {

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// P2P payload protection: shadPS4 core/net/p2p_crypto.cpp on CommonCrypto.
+// P2P payload protection: shadPS4 core/net/p2p_crypto.cpp on the runtime crypto shim.
 
 #include "ps4_net_p2p_crypto.h"
 
-#include <CommonCrypto/CommonCryptor.h>
-#include <CommonCrypto/CommonHMAC.h>
+#include "ps4_crypto.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,28 +16,19 @@ static bool crypt_in_place(uint8_t *payload, size_t len, const uint8_t key[PS4_P
                            const uint8_t seed[IV_SEED_SIZE], bool encrypt) {
     uint8_t iv[16];
     for (size_t i = 0; i < sizeof(iv); i++) iv[i] = seed[i & 3];
-    CCCryptorRef cryptor = NULL;
-    if (CCCryptorCreateWithMode(encrypt ? kCCEncrypt : kCCDecrypt, kCCModeCFB, kCCAlgorithmAES, ccNoPadding, iv, key,
-                                PS4_P2P_KEY_SIZE, NULL, 0, 0, 0, &cryptor) != kCCSuccess) {
-        return false;
-    }
-    size_t moved = 0;
-    size_t final_moved = 0;
-    const bool ok = CCCryptorUpdate(cryptor, payload, len, payload, len, &moved) == kCCSuccess &&
-                    CCCryptorFinal(cryptor, payload + moved, len - moved, &final_moved) == kCCSuccess;
-    CCCryptorRelease(cryptor);
-    return ok && moved + final_moved == len;
+    _Static_assert(PS4_P2P_KEY_SIZE == 16, "the P2P cipher is AES-128");
+    return ps4_aes128_cfb128(encrypt, key, iv, payload, len);
 }
 
 static void sign(const uint8_t *body, size_t len, const uint8_t key[PS4_P2P_KEY_SIZE], uint8_t out[SIGNATURE_SIZE]) {
-    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
-    CCHmac(kCCHmacAlgSHA1, key, PS4_P2P_KEY_SIZE, body, len, digest);
+    uint8_t digest[PS4_SHA1_SIZE];
+    ps4_hmac_sha1(key, PS4_P2P_KEY_SIZE, body, len, digest);
     memcpy(out, digest, SIGNATURE_SIZE);
 }
 
 void ps4_p2p_derive_communication_id(const uint8_t value[16], uint8_t out[4]) {
-    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
-    CCHmac(kCCHmacAlgSHA1, value, 16, NULL, 0, digest);
+    uint8_t digest[PS4_SHA1_SIZE];
+    ps4_hmac_sha1(value, 16, NULL, 0, digest);
     memcpy(out, digest, 4);
 }
 
@@ -78,7 +68,7 @@ bool ps4_p2p_unprotect(const uint8_t *data, size_t len, bool encrypt, bool sign_
     if (sign_body) {
         uint8_t expected[SIGNATURE_SIZE];
         sign(out, body_len, key, expected);
-        if (timingsafe_bcmp(signature, expected, SIGNATURE_SIZE) != 0) return false;
+        if (!ps4_ct_equal(signature, expected, SIGNATURE_SIZE)) return false;
     }
     if (encrypt && !crypt_in_place(out, body_len, key, seed, false)) return false;
     *out_len = body_len;

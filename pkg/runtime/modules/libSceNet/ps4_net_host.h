@@ -75,7 +75,7 @@ typedef enum Ps4NetWaitResult {
 // Waits on a single socket, for a blocking guest call.
 Ps4NetWaitResult ps4_net_host_wait_one(int s, uint32_t interest, const Ps4NetWake *wake, int64_t deadline_ns);
 
-// Host kqueue backing one guest epoll. Always level-triggered.
+// Host kqueue (macOS) or epoll (Linux) backing one guest epoll. Always level-triggered.
 enum {
     PS4_NET_EV_IN = 1u << 0,
     PS4_NET_EV_OUT = 1u << 1,
@@ -95,13 +95,13 @@ typedef struct Ps4NetHostEvent {
 } Ps4NetHostEvent;
 
 typedef struct Ps4NetHostEpoll {
-    int kq;
+    int handle; // the kqueue or epoll descriptor
     Ps4NetWake wake;
 } Ps4NetHostEpoll;
 
 bool ps4_net_host_epoll_init(Ps4NetHostEpoll *ep);
 void ps4_net_host_epoll_destroy(Ps4NetHostEpoll *ep);
-// Add and modify are the same for kqueue; the guest layer checks EEXIST/ENOENT.
+// Add and modify are the same here; the guest layer checks EEXIST/ENOENT.
 int ps4_net_host_epoll_set(Ps4NetHostEpoll *ep, int s, uint64_t tag, uint32_t events);
 int ps4_net_host_epoll_remove(Ps4NetHostEpoll *ep, int s);
 // Waits for at most cap (<= 64) events. *woken tells the wake handle fired (not drained).

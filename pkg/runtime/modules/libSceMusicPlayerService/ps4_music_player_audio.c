@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Decoding and output for libSceMusicPlayerService (see ps4_music_player_audio.h).
+// Decoding and output for libSceMusicPlayerService (see ps4_music_player_audio.h): AudioToolbox
+// on macOS, FFmpeg and AAudio on every other host.
 
 #include "ps4_music_player_audio.h"
 
+#if defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
+#else
+#include <aaudio/AAudio.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libavutil/mem.h>
+#include <libswresample/swresample.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +38,8 @@ static bool decodable_extension(const char *path) {
     }
     return false;
 }
+
+#if defined(__APPLE__)
 
 bool ps4_mps_decode_file(const char *host_path, Ps4MpsPcm *out) {
     memset(out, 0, sizeof(*out));
@@ -108,6 +121,123 @@ done:
     return ok;
 }
 
+#else
+
+// Appends the S16 conversion of one decoded frame (or the converter's tail when frame is NULL).
+static bool append_converted(SwrContext *swr, const AVFrame *frame, uint32_t channels, int16_t **buf,
+                             size_t *frames, size_t *cap_frames) {
+    const int in_count = frame ? frame->nb_samples : 0;
+    const int out_max = swr_get_out_samples(swr, in_count);
+    if (out_max <= 0) return true;
+    if (*cap_frames - *frames < (size_t)out_max) {
+        size_t cap = *cap_frames * 2;
+        if (cap - *frames < (size_t)out_max) cap = *frames + (size_t)out_max;
+        int16_t *grown = (int16_t *)realloc(*buf, cap * channels * sizeof(int16_t));
+        if (!grown) return false;
+        *buf = grown;
+        *cap_frames = cap;
+    }
+    uint8_t *dst = (uint8_t *)(*buf + *frames * channels);
+    const int n = swr_convert(swr, &dst, out_max, frame ? (const uint8_t **)frame->extended_data : NULL, in_count);
+    if (n < 0) return false;
+    *frames += (size_t)n;
+    return true;
+}
+
+// Receives every frame the decoder has ready and converts it; false on an error.
+static bool drain_decoder(AVCodecContext *avctx, AVFrame *frame, SwrContext *swr, uint32_t channels, int16_t **buf,
+                          size_t *frames, size_t *cap_frames) {
+    for (;;) {
+        const int err = avcodec_receive_frame(avctx, frame);
+        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) return true;
+        if (err < 0) return false;
+        const bool ok = append_converted(swr, frame, channels, buf, frames, cap_frames);
+        av_frame_unref(frame);
+        if (!ok) return false;
+    }
+}
+
+bool ps4_mps_decode_file(const char *host_path, Ps4MpsPcm *out) {
+    memset(out, 0, sizeof(*out));
+    if (!decodable_extension(host_path)) return false;
+
+    bool ok = false;
+    AVFormatContext *fmt = NULL;
+    AVCodecContext *avctx = NULL;
+    AVPacket *pkt = NULL;
+    AVFrame *frame = NULL;
+    SwrContext *swr = NULL;
+    AVChannelLayout layout = {0};
+    int16_t *buf = NULL;
+    size_t frames = 0, cap_frames = 0;
+
+    if (avformat_open_input(&fmt, host_path, NULL, NULL) < 0) return false;
+    if (avformat_find_stream_info(fmt, NULL) < 0) goto done;
+    const AVCodec *codec = NULL;
+    const int stream = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+    if (stream < 0 || !codec) goto done;
+    avctx = avcodec_alloc_context3(codec);
+    pkt = av_packet_alloc();
+    frame = av_frame_alloc();
+    if (!avctx || !pkt || !frame) goto done;
+    if (avcodec_parameters_to_context(avctx, fmt->streams[stream]->codecpar) < 0) goto done;
+    avctx->pkt_timebase = fmt->streams[stream]->time_base;
+    if (avcodec_open2(avctx, codec, NULL) < 0) goto done;
+
+    // Signed 16-bit interleaved at the file's own rate and channel count, as the decoders of
+    // shadPS4 deliver it (its FFmpeg path keeps the codec's layout and rate too).
+    const uint32_t channels = (uint32_t)avctx->ch_layout.nb_channels;
+    const uint32_t hz = (uint32_t)avctx->sample_rate;
+    if (channels == 0 || hz == 0) goto done;
+    if (avctx->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+        av_channel_layout_default(&layout, (int)channels);
+    } else if (av_channel_layout_copy(&layout, &avctx->ch_layout) < 0) {
+        goto done;
+    }
+    if (swr_alloc_set_opts2(&swr, &layout, AV_SAMPLE_FMT_S16, (int)hz, &layout, avctx->sample_fmt, (int)hz, 0, NULL) < 0 ||
+        swr_init(swr) < 0) {
+        goto done;
+    }
+
+    // The container's duration is exact for most formats and an estimate for some (MP3): it only
+    // sizes the first allocation.
+    int64_t hint = fmt->duration > 0 ? fmt->duration * (int64_t)hz / AV_TIME_BASE : (int64_t)hz;
+    if (hint <= 0) hint = (int64_t)hz;
+    cap_frames = (size_t)hint + 4096;
+    buf = (int16_t *)malloc(cap_frames * channels * sizeof(int16_t));
+    if (!buf) goto done;
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        const bool mine = pkt->stream_index == stream;
+        const int sent = mine ? avcodec_send_packet(avctx, pkt) : 0;
+        av_packet_unref(pkt);
+        // A damaged packet is skipped; the rest of the file still plays.
+        if (sent < 0 && sent != AVERROR(EAGAIN)) continue;
+        if (!drain_decoder(avctx, frame, swr, channels, &buf, &frames, &cap_frames)) goto done;
+    }
+    avcodec_send_packet(avctx, NULL);
+    if (!drain_decoder(avctx, frame, swr, channels, &buf, &frames, &cap_frames)) goto done;
+    if (!append_converted(swr, NULL, channels, &buf, &frames, &cap_frames)) goto done;
+    if (frames == 0) goto done;
+    out->buffer = buf;
+    out->samples = frames * channels;
+    out->channels = channels;
+    out->hz = hz;
+    buf = NULL;
+    ok = true;
+done:
+    free(buf);
+    swr_free(&swr);
+    av_channel_layout_uninit(&layout);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&avctx);
+    avformat_close_input(&fmt);
+    return ok;
+}
+
+#endif
+
 // ---------------------------------------------------------------- output stream
 
 // The player keeps at most five 2048-frame chunks queued; eight leave headroom.
@@ -121,7 +251,12 @@ struct Ps4MpsStream {
     uint32_t channels, hz;
     float gain;
     bool paused;
-    AudioComponentInstance unit; // NULL: PS4_AUDIO_NULL, played by the host clock
+    bool device;                 // false: PS4_AUDIO_NULL, played by the host clock
+#if defined(__APPLE__)
+    AudioComponentInstance unit;
+#else
+    AAudioStream *stream;
+#endif
     uint64_t clock_us;           // PS4_AUDIO_NULL: playback accounted up to this time
 };
 
@@ -161,6 +296,8 @@ static void clock_advance(Ps4MpsStream *s) {
     ring_drop(s, (size_t)frames * s->channels);
     s->clock_us += frames * 1000000u / s->hz;
 }
+
+#if defined(__APPLE__)
 
 static OSStatus render_cb(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
                           UInt32 bus, UInt32 frames, AudioBufferList *io) {
@@ -213,6 +350,50 @@ static AudioComponentInstance unit_open(Ps4MpsStream *s) {
     return unit;
 }
 
+#else
+
+// Fills a float buffer from the ring with the gain applied; the rest is silence.
+static aaudio_data_callback_result_t render_cb(AAudioStream *stream, void *user, void *audio, int32_t frames) {
+    (void)stream;
+    Ps4MpsStream *s = (Ps4MpsStream *)user;
+    float *dst = (float *)audio;
+    const size_t want = (size_t)frames * s->channels;
+    pthread_mutex_lock(&s->mu);
+    const float g = s->gain * (1.0f / 32768.0f);
+    size_t i = 0;
+    for (; i < want && s->fill > 0; i++) {
+        dst[i] = (float)s->ring[s->rd] * g;
+        s->rd = (s->rd + 1) % s->cap;
+        s->fill--;
+    }
+    pthread_mutex_unlock(&s->mu);
+    for (; i < want; i++) dst[i] = 0.0f;
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+// Opens a float output stream at the file's rate and channel count; AAudio resamples to the
+// device. The stream is created stopped: the player resumes it through set_paused.
+static AAudioStream *stream_open(Ps4MpsStream *s) {
+    AAudioStreamBuilder *builder = NULL;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) return NULL;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSampleRate(builder, (int32_t)s->hz);
+    AAudioStreamBuilder_setChannelCount(builder, (int32_t)s->channels);
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+    AAudioStreamBuilder_setDataCallback(builder, render_cb, s);
+    AAudioStream *stream = NULL;
+    const aaudio_result_t rc = AAudioStreamBuilder_openStream(builder, &stream);
+    AAudioStreamBuilder_delete(builder);
+    if (rc != AAUDIO_OK) {
+        fprintf(stderr, "[MusicPlayer] AAudio open failed: %s\n", AAudio_convertResultToText(rc));
+        return NULL;
+    }
+    return stream;
+}
+
+#endif
+
 Ps4MpsStream *ps4_mps_stream_open(uint32_t channels, uint32_t hz) {
     if (channels == 0 || hz == 0) return NULL;
     Ps4MpsStream *s = (Ps4MpsStream *)calloc(1, sizeof(*s));
@@ -231,8 +412,14 @@ Ps4MpsStream *ps4_mps_stream_open(uint32_t channels, uint32_t hz) {
     s->paused = true;
     s->clock_us = now_us();
     if (!audio_null()) {
+#if defined(__APPLE__)
         s->unit = unit_open(s);
-        if (!s->unit) {
+        s->device = s->unit != NULL;
+#else
+        s->stream = stream_open(s);
+        s->device = s->stream != NULL;
+#endif
+        if (!s->device) {
             fprintf(stderr, "[MusicPlayer] cannot open the default output device\n");
             ps4_mps_stream_destroy(s);
             return NULL;
@@ -243,11 +430,15 @@ Ps4MpsStream *ps4_mps_stream_open(uint32_t channels, uint32_t hz) {
 
 void ps4_mps_stream_destroy(Ps4MpsStream *s) {
     if (!s) return;
+#if defined(__APPLE__)
     if (s->unit) {
         AudioOutputUnitStop(s->unit); // waits for a running render callback
         AudioUnitUninitialize(s->unit);
         AudioComponentInstanceDispose(s->unit);
     }
+#else
+    if (s->stream) AAudioStream_close(s->stream); // stops the stream and waits for a running callback
+#endif
     pthread_mutex_destroy(&s->mu);
     free(s->ring);
     free(s);
@@ -255,7 +446,7 @@ void ps4_mps_stream_destroy(Ps4MpsStream *s) {
 
 bool ps4_mps_stream_put(Ps4MpsStream *s, const int16_t *samples, size_t count) {
     pthread_mutex_lock(&s->mu);
-    if (!s->unit) clock_advance(s);
+    if (!s->device) clock_advance(s);
     const bool fits = count <= s->cap - s->fill;
     if (fits) {
         size_t wr = (s->rd + s->fill) % s->cap;
@@ -270,7 +461,7 @@ bool ps4_mps_stream_put(Ps4MpsStream *s, const int16_t *samples, size_t count) {
 
 size_t ps4_mps_stream_queued_bytes(Ps4MpsStream *s) {
     pthread_mutex_lock(&s->mu);
-    if (!s->unit) clock_advance(s);
+    if (!s->device) clock_advance(s);
     const size_t bytes = s->fill * sizeof(int16_t);
     pthread_mutex_unlock(&s->mu);
     return bytes;
@@ -286,17 +477,25 @@ void ps4_mps_stream_clear(Ps4MpsStream *s) {
 void ps4_mps_stream_set_paused(Ps4MpsStream *s, bool paused) {
     pthread_mutex_lock(&s->mu);
     const bool change = s->paused != paused;
-    if (change && !s->unit) clock_advance(s); // account the time played before a pause
+    if (change && !s->device) clock_advance(s); // account the time played before a pause
     s->paused = paused;
     if (change) s->clock_us = now_us();
     pthread_mutex_unlock(&s->mu);
     // Start / Stop wait for the render callback, so they run without the lock.
-    if (change && s->unit) {
+    if (change && s->device) {
+#if defined(__APPLE__)
         if (paused) {
             AudioOutputUnitStop(s->unit);
         } else {
             AudioOutputUnitStart(s->unit);
         }
+#else
+        if (paused) {
+            AAudioStream_requestPause(s->stream);
+        } else {
+            AAudioStream_requestStart(s->stream);
+        }
+#endif
     }
 }
 

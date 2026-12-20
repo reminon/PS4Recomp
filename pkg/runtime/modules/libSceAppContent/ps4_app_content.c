@@ -20,7 +20,7 @@
 #include "ps4_vfs.h"
 #include <dirent.h>
 #include <errno.h>
-#include <removefile.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,12 +124,18 @@ static void temp_dir_path(char *out_path, size_t out_sz) {
 }
 
 // Deletes the temporary data directory with its contents and creates it empty.
+static int remove_tree_entry(const char *path, const struct stat *sb, int type, struct FTW *ftw) {
+    (void)sb;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
 static void format_temp_dir(const char *temp_dir) {
-    removefile_state_t state = removefile_state_alloc();
-    if (removefile(temp_dir, state, REMOVEFILE_RECURSIVE) != 0 && errno != ENOENT) {
+    // Contents first, then the directory itself; links are removed, not followed.
+    if (nftw(temp_dir, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS) != 0 && errno != ENOENT) {
         fprintf(stderr, "[ps4-appcontent] could not clear %s: %s\n", temp_dir, strerror(errno));
     }
-    removefile_state_free(state);
 }
 
 // shadPS4 CanAddEntitlement: room in the list and the label not yet listed for the service.

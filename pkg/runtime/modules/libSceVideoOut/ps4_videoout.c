@@ -8,7 +8,7 @@ int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint
                           void (*on_done)(void *), void *arg);
 int ps4_gnm_read_display_cpu(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                              uint32_t tiling_mode, uint32_t pixel_format, uint8_t *out_bgra);
-// Wakes the command processor's wait thread (ps4_gnm_metal.mm); weak: not every test links it.
+// Wakes the command processor's wait thread (ps4_gnm_cp.cpp); weak: not every test links it.
 void ps4_gnm_metal_flip_label_released(void) __attribute__((weak));
 #include <stdio.h>
 #include <stdlib.h>

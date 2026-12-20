@@ -198,7 +198,7 @@ struct RegSnap {
 // closes the gate on a crash's way out and waits for the callbacks inside; later ones return at
 // once. Atomics only: the gate itself is never destroyed in a way a late callback could see.
 // Function-local statics with destructors are heap objects that are never destroyed in this file
-// and ps4_gnm_metal.mm (`static T& x = *new T;`): constructed at first use, possibly after the
+// and ps4_gnm_cp.cpp (`static T& x = *new T;`): constructed at first use, possibly after the
 // exit handlers (ReleaseBackend, StopGfxWatchdog) were registered, they would be destroyed before
 // those handlers run, while the queue wait thread, the encoder or a completion still uses them.
 struct CompletionGate {
@@ -10575,45 +10575,6 @@ bool GpuDma(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, bool
     return true;
 }
 
-// shadPS4 src/video_core/amdgpu/regs.cpp: Regs::SetDefaults (values from fpPS4)
-void SetRegDefaults(uint32_t* regs) {
-    static const uint32_t kDefaults[] = {
-        0x00000000u, 0x80000000u, 0x40004000u, 0xdeadbeefu, 0x00000000u, 0x40004000u, 0x00000000u,
-        0x40004000u, 0x00000000u, 0x40004000u, 0x00000000u, 0x40004000u, 0xaa99aaaau, 0x00000000u,
-        0xdeadbeefu, 0xdeadbeefu, 0x80000000u, 0x40004000u, 0x00000000u, 0x00000000u, 0x80000000u,
-        0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u,
-        0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u,
-        0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u,
-        0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u,
-        0x40004000u, 0x80000000u, 0x40004000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
-        0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
-        0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
-        0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
-        0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
-        0x2a00161au,
-    };
-    // CLEAR_STATE resets the context registers only (SH/uconfig state persists on hardware;
-    // shadPS4 clears the whole array, which loses shader programs set before the clear).
-    memset(&regs[0xA000], 0, 0x2000 * sizeof(uint32_t));
-    memcpy(&regs[0xA000 + 0x80], kDefaults, sizeof(kDefaults));
-    regs[0xA000 + 0x000d] = 0x40004000u;
-    regs[0xA000 + 0x01b6] = 0x00000002u;
-    regs[0xA000 + 0x0204] = 0x00090000u;
-    regs[0xA000 + 0x0205] = 0x00000004u;
-    regs[0xA000 + 0x0295] = 0x00000100u;
-    regs[0xA000 + 0x0296] = 0x00000080u;
-    regs[0xA000 + 0x0297] = 0x00000002u;
-    regs[0xA000 + 0x02aa] = 0x00001000u;
-    regs[0xA000 + 0x02f7] = 0x00001000u;
-    regs[0xA000 + 0x02f9] = 0x00000005u;
-    regs[0xA000 + 0x02fa] = 0x3f800000u;
-    regs[0xA000 + 0x02fb] = 0x3f800000u;
-    regs[0xA000 + 0x02fc] = 0x3f800000u;
-    regs[0xA000 + 0x02fd] = 0x3f800000u;
-    regs[0xA000 + 0x0316] = 0x0000000eu;
-    regs[0xA000 + 0x0317] = 0x00000010u;
-}
-
 // ---- PS4_GNM_LABEL_TRACE=<guest address> (diagnostics): the label writes (EOP / RELEASE_MEM /
 // EOS) to that qword are logged with where their time goes: CP -> encoder, encoder -> commit of the
 // command buffer the write waits for (and the work encoded into it after the label), commit -> GPU
@@ -10689,7 +10650,7 @@ void AfterGpuImpl(std::function<void()> fn, int queue) {
     // is committed; the action is tagged with that instead of committing right away, so a stream
     // with many fences (one per compute dispatch, occlusion query, ...) still ends up in a few
     // command buffers. Every CP entry point commits the open buffers before returning
-    // (ps4_gnm_metal.mm), or, at the end of a compute submission, holds Main's for 0.5 ms at most
+    // (ps4_gnm_cp.cpp), or, at the end of a compute submission, holds Main's for 0.5 ms at most
     // plus the encoder jobs queued before the release (FlushCompute), so the action cannot be
     // stranded.
     bool now = false;

@@ -152,8 +152,9 @@ func (l *Arm64Lifter) logicFlags(size int, armOp, old, b string) []string {
 	return []string{fmt.Sprintf("    %s w3, %s, %s", armOp, old, b), fmt.Sprintf("    lsl w3, w3, #%d", sh), "    tst w3, w3"}
 }
 
-// splitLockSym is the runtime's split-lock word (emitter trampoline): 0 free, 1 held.
-const splitLockSym = "_recomp_split_lock"
+// splitLockName is the C identifier of the runtime's split-lock word (emitter trampoline): 0
+// free, 1 held.
+const splitLockName = "recomp_split_lock"
 
 // The ALU instructions of the split fallback of LDCLR (old & ~operand) and LDSET (old | operand).
 const (
@@ -176,6 +177,7 @@ func (l *Arm64Lifter) splitGuard(size int, atomic, slow []string) []string {
 	l.labelCounter++
 	n := uitoa(uint64(l.labelCounter))
 	split, spin, done := "L_split_"+n, "L_split_spin_"+n, "L_split_done_"+n
+	lockSym := l.target.Sym(splitLockName)
 	out := make([]string, 0, len(atomic)+len(slow)+18)
 	out = append(out,
 		fmt.Sprintf("    add x17, x16, #%d", size-1),
@@ -185,8 +187,8 @@ func (l *Arm64Lifter) splitGuard(size int, atomic, slow []string) []string {
 	out = append(out, atomic...)
 	out = append(out, "    b "+done,
 		split+":",
-		"    adrp x30, "+splitLockSym+"@PAGE",
-		"    add x30, x30, "+splitLockSym+"@PAGEOFF",
+		"    adrp x30, "+l.target.PageHi(lockSym),
+		"    add x30, x30, "+l.target.PageLo(lockSym),
 		spin+":",
 		"    mov w17, #1",
 		"    swpa w17, w17, [x30]",
@@ -194,8 +196,8 @@ func (l *Arm64Lifter) splitGuard(size int, atomic, slow []string) []string {
 		"    dmb ish")
 	out = append(out, slow...)
 	return append(out,
-		"    adrp x30, "+splitLockSym+"@PAGE",
-		"    add x30, x30, "+splitLockSym+"@PAGEOFF",
+		"    adrp x30, "+l.target.PageHi(lockSym),
+		"    add x30, x30, "+l.target.PageLo(lockSym),
 		"    stlr wzr, [x30]",
 		"    dmb ish",
 		done+":")

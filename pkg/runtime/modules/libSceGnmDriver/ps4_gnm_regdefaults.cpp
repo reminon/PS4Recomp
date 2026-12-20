@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Liverpool register defaults for CLEAR_STATE, shared by every GNM rendering backend.
+// Moved out of ps4_gnm_draw.mm unchanged.
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+
+#include <stdint.h>
+#include <string.h>
+
+#include "ps4_gnm_draw.h"
+
+namespace ps4draw {
+
+// shadPS4 src/video_core/amdgpu/regs.cpp: Regs::SetDefaults (values from fpPS4)
+void SetRegDefaults(uint32_t* regs) {
+    static const uint32_t kDefaults[] = {
+        0x00000000u, 0x80000000u, 0x40004000u, 0xdeadbeefu, 0x00000000u, 0x40004000u, 0x00000000u,
+        0x40004000u, 0x00000000u, 0x40004000u, 0x00000000u, 0x40004000u, 0xaa99aaaau, 0x00000000u,
+        0xdeadbeefu, 0xdeadbeefu, 0x80000000u, 0x40004000u, 0x00000000u, 0x00000000u, 0x80000000u,
+        0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u,
+        0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u,
+        0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u,
+        0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u, 0x40004000u, 0x80000000u,
+        0x40004000u, 0x80000000u, 0x40004000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+        0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+        0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+        0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+        0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+        0x2a00161au,
+    };
+    // CLEAR_STATE resets the context registers only (SH/uconfig state persists on hardware;
+    // shadPS4 clears the whole array, which loses shader programs set before the clear).
+    memset(&regs[0xA000], 0, 0x2000 * sizeof(uint32_t));
+    memcpy(&regs[0xA000 + 0x80], kDefaults, sizeof(kDefaults));
+    regs[0xA000 + 0x000d] = 0x40004000u;
+    regs[0xA000 + 0x01b6] = 0x00000002u;
+    regs[0xA000 + 0x0204] = 0x00090000u;
+    regs[0xA000 + 0x0205] = 0x00000004u;
+    regs[0xA000 + 0x0295] = 0x00000100u;
+    regs[0xA000 + 0x0296] = 0x00000080u;
+    regs[0xA000 + 0x0297] = 0x00000002u;
+    regs[0xA000 + 0x02aa] = 0x00001000u;
+    regs[0xA000 + 0x02f7] = 0x00001000u;
+    regs[0xA000 + 0x02f9] = 0x00000005u;
+    regs[0xA000 + 0x02fa] = 0x3f800000u;
+    regs[0xA000 + 0x02fb] = 0x3f800000u;
+    regs[0xA000 + 0x02fc] = 0x3f800000u;
+    regs[0xA000 + 0x02fd] = 0x3f800000u;
+    regs[0xA000 + 0x0316] = 0x0000000eu;
+    regs[0xA000 + 0x0317] = 0x00000010u;
+}
+
+} // namespace ps4draw

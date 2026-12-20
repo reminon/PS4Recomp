@@ -3,13 +3,18 @@
 // Host side of the guest network stack: shadPS4 core/net/host_net.cpp, macOS backend.
 
 #include "ps4_net_host.h"
+#include "ps4_platform.h"
 #include "ps4_net_types.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#if defined(__APPLE__)
 #include <sys/event.h>
+#else
+#include <sys/epoll.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <time.h>
@@ -122,8 +127,7 @@ bool ps4_net_host_configure(int s) {
     if (!set_nonblocking(s)) return false;
     set_cloexec(s);
     // Don't let a dead peer SIGPIPE the process.
-    const int on = 1;
-    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+    ps4_socket_suppress_sigpipe(s);
     return true;
 }
 
@@ -218,7 +222,7 @@ int ps4_net_host_sendto(int s, const void *buf, size_t len, int flags, const str
                         socklen_t addr_len, int64_t *out) {
     ssize_t n;
     do {
-        n = addr ? sendto(s, buf, len, flags, addr, addr_len) : send(s, buf, len, flags);
+        n = addr ? sendto(s, buf, len, flags | PS4_MSG_NOSIGNAL, addr, addr_len) : send(s, buf, len, flags | PS4_MSG_NOSIGNAL);
     } while (n < 0 && errno == EINTR);
     if (n < 0) return ps4_net_host_last_error();
     *out = n;
@@ -288,24 +292,25 @@ Ps4NetWaitResult ps4_net_host_wait_one(int s, uint32_t interest, const Ps4NetWak
     }
 }
 
+#if defined(__APPLE__)
 bool ps4_net_host_epoll_init(Ps4NetHostEpoll *ep) {
-    ep->kq = -1;
+    ep->handle = -1;
     if (!ps4_net_wake_init(&ep->wake)) return false;
-    ep->kq = kqueue();
-    if (ep->kq < 0) {
+    ep->handle = kqueue();
+    if (ep->handle < 0) {
         ps4_net_wake_destroy(&ep->wake);
         return false;
     }
-    set_cloexec(ep->kq);
+    set_cloexec(ep->handle);
     struct kevent kev;
     EV_SET(&kev, ep->wake.read_fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)PS4_NET_RESERVED_TAG);
-    kevent(ep->kq, &kev, 1, NULL, 0, NULL);
+    kevent(ep->handle, &kev, 1, NULL, 0, NULL);
     return true;
 }
 
 void ps4_net_host_epoll_destroy(Ps4NetHostEpoll *ep) {
-    if (ep->kq >= 0) close(ep->kq);
-    ep->kq = -1;
+    if (ep->handle >= 0) close(ep->handle);
+    ep->handle = -1;
     ps4_net_wake_destroy(&ep->wake);
 }
 
@@ -318,7 +323,7 @@ int ps4_net_host_epoll_set(Ps4NetHostEpoll *ep, int s, uint64_t tag, uint32_t ev
     struct kevent results[2];
     EV_SET(&changes[0], s, EVFILT_READ, (events & PS4_NET_EV_IN) ? arm : disarm, 0, 0, (void *)(uintptr_t)tag);
     EV_SET(&changes[1], s, EVFILT_WRITE, (events & PS4_NET_EV_OUT) ? arm : disarm, 0, 0, (void *)(uintptr_t)tag);
-    const int n = kevent(ep->kq, changes, 2, results, 2, NULL);
+    const int n = kevent(ep->handle, changes, 2, results, 2, NULL);
     if (n < 0) return ps4_net_host_last_error();
     for (int i = 0; i < n; i++) {
         // EV_RECEIPT gives an EV_ERROR entry per change, data 0 on success. ENOENT is deleting a
@@ -351,7 +356,7 @@ int ps4_net_host_epoll_wait(Ps4NetHostEpoll *ep, Ps4NetHostEvent *out, int cap, 
             ts.tv_nsec = (long)(left % 1000000000LL);
             pts = &ts;
         }
-        const int n = kevent(ep->kq, NULL, 0, buf, cap, pts);
+        const int n = kevent(ep->handle, NULL, 0, buf, cap, pts);
         if (n < 0) {
             if (errno == EINTR) continue;
             return ps4_net_host_last_error();
@@ -385,3 +390,75 @@ int ps4_net_host_epoll_wait(Ps4NetHostEpoll *ep, Ps4NetHostEvent *out, int cap, 
         if (n > 0 || expired(deadline_ns)) return 0;
     }
 }
+#else
+bool ps4_net_host_epoll_init(Ps4NetHostEpoll *ep) {
+    ep->handle = -1;
+    if (!ps4_net_wake_init(&ep->wake)) return false;
+    ep->handle = epoll_create1(EPOLL_CLOEXEC);
+    if (ep->handle < 0) {
+        ps4_net_wake_destroy(&ep->wake);
+        return false;
+    }
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = PS4_NET_RESERVED_TAG};
+    epoll_ctl(ep->handle, EPOLL_CTL_ADD, ep->wake.read_fd, &ev);
+    return true;
+}
+
+void ps4_net_host_epoll_destroy(Ps4NetHostEpoll *ep) {
+    if (ep->handle >= 0) close(ep->handle);
+    ep->handle = -1;
+    ps4_net_wake_destroy(&ep->wake);
+}
+
+int ps4_net_host_epoll_set(Ps4NetHostEpoll *ep, int s, uint64_t tag, uint32_t events) {
+    // With neither EvIn nor EvOut epoll would still report ERR/HUP; the guest side expects nothing
+    // (as in shadPS4, whose host is kqueue), so the descriptor is taken out.
+    if ((events & (PS4_NET_EV_IN | PS4_NET_EV_OUT)) == 0) {
+        if (epoll_ctl(ep->handle, EPOLL_CTL_DEL, s, NULL) != 0 && errno != ENOENT) return ps4_net_host_last_error();
+        return 0;
+    }
+    struct epoll_event ev = {.data.u64 = tag};
+    // EPOLLRDHUP is the peer's shutdown, what kqueue reports as EV_EOF on the read filter.
+    if (events & PS4_NET_EV_IN) ev.events |= EPOLLIN | EPOLLRDHUP;
+    if (events & PS4_NET_EV_OUT) ev.events |= EPOLLOUT;
+    if (epoll_ctl(ep->handle, EPOLL_CTL_MOD, s, &ev) == 0) return 0;
+    if (errno != ENOENT) return ps4_net_host_last_error();
+    return epoll_ctl(ep->handle, EPOLL_CTL_ADD, s, &ev) == 0 ? 0 : ps4_net_host_last_error();
+}
+
+int ps4_net_host_epoll_remove(Ps4NetHostEpoll *ep, int s) {
+    return ps4_net_host_epoll_set(ep, s, 0, 0);
+}
+
+int ps4_net_host_epoll_wait(Ps4NetHostEpoll *ep, Ps4NetHostEvent *out, int cap, int64_t deadline_ns, int *count,
+                            bool *woken) {
+    struct epoll_event buf[PS4_NET_HOST_EPOLL_MAX_EVENTS];
+    if (cap > PS4_NET_HOST_EPOLL_MAX_EVENTS) cap = PS4_NET_HOST_EPOLL_MAX_EVENTS;
+    *count = 0;
+    *woken = false;
+    if (cap <= 0) return ORBIS_NET_EINVAL;
+    for (;;) {
+        const int n = epoll_wait(ep->handle, buf, cap, timeout_ms(deadline_ns));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return ps4_net_host_last_error();
+        }
+        for (int i = 0; i < n; i++) {
+            const uint64_t tag = buf[i].data.u64;
+            if (tag == PS4_NET_RESERVED_TAG) {
+                *woken = true;
+                continue;
+            }
+            uint32_t ev = 0;
+            if (buf[i].events & EPOLLIN) ev |= PS4_NET_EV_IN;
+            if (buf[i].events & EPOLLOUT) ev |= PS4_NET_EV_OUT;
+            if (buf[i].events & (EPOLLHUP | EPOLLRDHUP)) ev |= PS4_NET_EV_HUP;
+            if (buf[i].events & EPOLLERR) ev |= PS4_NET_EV_ERR;
+            out[*count].tag = tag;
+            out[*count].events = ev;
+            (*count)++;
+        }
+        if (n > 0 || expired(deadline_ns)) return 0;
+    }
+}
+#endif

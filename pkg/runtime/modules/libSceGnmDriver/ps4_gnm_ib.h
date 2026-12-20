@@ -1,4 +1,4 @@
-// PM4 INDIRECT_BUFFER nesting for the command processor walkers in ps4_gnm_metal.mm.
+// PM4 INDIRECT_BUFFER nesting for the command processor walkers in ps4_gnm_cp.cpp.
 #pragma once
 #include <stdint.h>
 #include <vector>

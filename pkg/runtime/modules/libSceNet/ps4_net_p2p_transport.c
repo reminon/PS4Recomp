@@ -9,6 +9,7 @@
 // owner's.
 
 #include "ps4_net_p2p_transport.h"
+#include "ps4_platform.h"
 #include "ps4_net_types.h"
 
 #include <arpa/inet.h>
@@ -394,7 +395,7 @@ static bool grow(void **items, int *cap, int count, size_t size) {
 static struct sockaddr_in to_sockaddr(const Ps4P2PEndpoint *e) {
     struct sockaddr_in in;
     memset(&in, 0, sizeof(in));
-    in.sin_len = sizeof(in);
+    PS4_SET_SIN_LEN(&in, sizeof(in));
     in.sin_family = AF_INET;
     in.sin_addr.s_addr = e->addr;
     in.sin_port = e->port;

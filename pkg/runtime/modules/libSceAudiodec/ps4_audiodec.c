@@ -1,5 +1,6 @@
 // libSceAudiodec HLE: the PS4 audio decoder library, used by Uncharted 4's movie player.
-// Codec type 3 (MPEG-4 AAC-LC) is decoded with AudioToolbox's AudioConverter.
+// Codec type 3 (MPEG-4 AAC-LC) is decoded with AudioToolbox's AudioConverter on macOS and with
+// FFmpeg's AAC decoder (libavcodec) on every other host.
 //
 // Neither shadPS4 nor this repository had an implementation, and no public header documents the
 // PS4 structures, so the contract below comes from Uncharted 4 (CUSA04529 v1.32) itself: the one
@@ -27,8 +28,8 @@
 //   Config 1 = ADTS [V]: the access unit starts with the ADTS header (U4 passes the frame from
 //   the syncword on). Config 2 = raw [V: U4 then passes its buffer as is, with the frequency
 //   index from its stream info and no ADTS check]; the channel count comes from the first
-//   syntactic element of each access unit (CPE = 2, else 1) [I]; a stereo frame that starts with
-//   a DSE/PCE/FIL element would be taken for mono. Others -> UNSUPPORTED.
+//   channel element of each access unit (CPE = 2, SCE or LFE = 1) [I], found by skipping any
+//   leading DSE, PCE and FIL elements. Others -> UNSUPPORTED.
 //   HE-AAC (SBR) is not implemented: enable HE-AAC != 0 -> UNSUPPORTED [I].
 // BsiInfo, M4AAC (0x14) [V size]: 00 u32 size, then written by Decode [I, U4 never reads it]:
 //   04 u32 sampling frequency (Hz), 08 u32 channels, 0C u32 samples per channel of the last
@@ -64,7 +65,14 @@
 // ---------------------------------------------------------------------------------------------
 #include "ps4_audiodec.h"
 
+#if defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
+#else
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libavutil/mem.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -118,14 +126,22 @@ typedef struct Audiodec {
     int slot;
     uint32_t id;
     AudiodecParamM4aac param;
+#if defined(__APPLE__)
     AudioConverterRef conv; // NULL until the first access unit
-    uint32_t rate, channels;
-    uint32_t frames; // samples per channel of the last access unit
     // Input of the converter's callback: one packet.
     const uint8_t *in_data;
     uint32_t in_size;
     bool in_taken;
     AudioStreamPacketDescription in_desc;
+#else
+    AVCodecContext *avctx; // NULL until the first access unit
+    AVPacket *pkt;
+    AVFrame *frame;
+    uint8_t *padded; // access unit copy with the padding libavcodec requires
+    size_t padded_cap;
+#endif
+    uint32_t rate, channels;
+    uint32_t frames; // samples per channel of the last access unit
     float out[AUDIODEC_FRAME * AUDIODEC_MAX_CH];
 } Audiodec;
 
@@ -147,6 +163,8 @@ static void *grange(GuestContext *ctx, uint64_t addr, uint64_t size) {
     return ctx->mem_base + addr;
 }
 
+static void audiodec_backend_close(Audiodec *d);
+
 static Audiodec *audiodec_acquire(uint64_t handle) {
     if (handle == 0 || handle > 0x7fffffffu) return NULL;
     uint32_t id = (uint32_t)handle;
@@ -167,7 +185,7 @@ static void audiodec_release(Audiodec *d) {
     const bool last = --d->refs == 0;
     pthread_mutex_unlock(&g_table_lock);
     if (!last) return;
-    if (d->conv) AudioConverterDispose(d->conv);
+    audiodec_backend_close(d);
     pthread_mutex_destroy(&d->lock);
     free(d);
 }
@@ -175,6 +193,76 @@ static void audiodec_release(Audiodec *d) {
 // ---------------------------------------------------------------------------------------------
 // AAC bitstream helpers
 // ---------------------------------------------------------------------------------------------
+
+// Reads the first channel element of a raw_data_block and returns its channel count (CPE 2,
+// SCE and LFE 1), skipping leading data stream, program config and fill elements. Falls back
+// to 1 for anything it cannot walk (a coupling channel, a truncated block, no element at all).
+typedef struct {
+    const uint8_t *p;
+    uint64_t bits, pos;
+} BitReader;
+
+static uint32_t br_read(BitReader *b, uint32_t n) {
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < n; i++, b->pos++) {
+        if (b->pos >= b->bits) {
+            b->pos = b->bits + 1; // marks the overrun
+            return 0;
+        }
+        v = (v << 1) | ((b->p[b->pos >> 3] >> (7 - (b->pos & 7))) & 1u);
+    }
+    return v;
+}
+
+static void br_align(BitReader *b) { b->pos = (b->pos + 7) & ~(uint64_t)7; }
+static void br_skip(BitReader *b, uint64_t n) { b->pos += n; }
+
+static uint32_t raw_first_element_channels(const uint8_t *data, uint32_t size) {
+    BitReader b = {data, (uint64_t)size * 8, 0};
+    for (int guard = 0; guard < 64; guard++) {
+        const uint32_t id = br_read(&b, 3);
+        if (b.pos > b.bits) return 1;
+        switch (id) {
+        case 0: // ID_SCE
+        case 3: // ID_LFE
+            return 1;
+        case 1: // ID_CPE
+            return 2;
+        case 4: { // ID_DSE: tag, byte_align flag, count (+ escape)
+            br_read(&b, 4);
+            const uint32_t align = br_read(&b, 1);
+            uint32_t cnt = br_read(&b, 8);
+            if (cnt == 255) cnt += br_read(&b, 8);
+            if (align) br_align(&b);
+            br_skip(&b, (uint64_t)cnt * 8);
+            break;
+        }
+        case 5: { // ID_PCE
+            br_read(&b, 4 + 2 + 4);
+            const uint32_t front = br_read(&b, 4), side = br_read(&b, 4), back = br_read(&b, 4);
+            const uint32_t lfe = br_read(&b, 2), assoc = br_read(&b, 3), cc = br_read(&b, 4);
+            if (br_read(&b, 1)) br_read(&b, 4); // mono mixdown
+            if (br_read(&b, 1)) br_read(&b, 4); // stereo mixdown
+            if (br_read(&b, 1)) br_read(&b, 3); // matrix mixdown
+            br_skip(&b, (uint64_t)(front + side + back) * 5 + (uint64_t)lfe * 4 + (uint64_t)assoc * 4 + (uint64_t)cc * 5);
+            br_align(&b);
+            const uint32_t comment = br_read(&b, 8);
+            br_skip(&b, (uint64_t)comment * 8);
+            break;
+        }
+        case 6: { // ID_FIL: count in bytes (+ escape)
+            uint32_t cnt = br_read(&b, 4);
+            if (cnt == 15) cnt += br_read(&b, 8) - 1;
+            br_skip(&b, (uint64_t)cnt * 8);
+            break;
+        }
+        default: // ID_CCE, ID_END: no channel element to read
+            return 1;
+        }
+        if (b.pos > b.bits) return 1;
+    }
+    return 1;
+}
 
 typedef struct {
     uint32_t object_type; // MPEG-4 audio object type (2 = AAC-LC)
@@ -195,6 +283,8 @@ static bool adts_parse(const uint8_t *p, uint32_t size, AdtsHeader *h) {
     h->header_size = crc ? 9u : 7u;
     return h->freq_index < 13 && h->frame_size > h->header_size;
 }
+
+#if defined(__APPLE__)
 
 // Magic cookie for AudioConverter: an MPEG-4 ES_Descriptor (the payload of an 'esds' box) that
 // carries the 2-byte AudioSpecificConfig.
@@ -295,6 +385,114 @@ static int32_t audiodec_decode_raw(Audiodec *d, const uint8_t *data, uint32_t si
     d->frames = frames;
     return 0;
 }
+
+static void audiodec_backend_close(Audiodec *d) {
+    if (d->conv) AudioConverterDispose(d->conv);
+    d->conv = NULL;
+}
+
+#else
+
+// The AudioSpecificConfig (2 bytes) of an AAC-LC stream: object type, frequency index, channels.
+static void make_asc(uint8_t *out, uint32_t object_type, uint32_t freq_index, uint32_t channels) {
+    out[0] = (uint8_t)((object_type << 3) | (freq_index >> 1));
+    out[1] = (uint8_t)(((freq_index & 1) << 7) | (channels << 3));
+}
+
+static void audiodec_backend_close(Audiodec *d) {
+    avcodec_free_context(&d->avctx);
+    av_packet_free(&d->pkt);
+    av_frame_free(&d->frame);
+    free(d->padded);
+    d->padded = NULL;
+    d->padded_cap = 0;
+}
+
+static int32_t audiodec_open_converter(Audiodec *d, uint32_t freq_index, uint32_t channels) {
+    if (d->avctx) {
+        if (d->rate == k_rates[freq_index] && d->channels == channels) return 0;
+        audiodec_backend_close(d);
+    }
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    if (!codec) {
+        fprintf(stderr, "[libSceAudiodec] libavcodec has no AAC decoder\n");
+        return PS4_AUDIODEC_ERROR_API_FAIL;
+    }
+    d->avctx = avcodec_alloc_context3(codec);
+    d->pkt = av_packet_alloc();
+    d->frame = av_frame_alloc();
+    if (!d->avctx || !d->pkt || !d->frame) goto fail;
+    d->avctx->extradata = av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!d->avctx->extradata) goto fail;
+    make_asc(d->avctx->extradata, 2, freq_index, channels);
+    d->avctx->extradata_size = 2;
+    d->avctx->sample_rate = (int)k_rates[freq_index];
+    av_channel_layout_default(&d->avctx->ch_layout, (int)channels);
+    const int err = avcodec_open2(d->avctx, codec, NULL);
+    if (err < 0) {
+        char msg[AV_ERROR_MAX_STRING_SIZE];
+        fprintf(stderr, "[libSceAudiodec] avcodec_open2(%u Hz, %u ch) failed: %s\n", k_rates[freq_index], channels,
+                av_make_error_string(msg, sizeof(msg), err));
+        goto fail;
+    }
+    d->rate = k_rates[freq_index];
+    d->channels = channels;
+    return 0;
+fail:
+    audiodec_backend_close(d);
+    return PS4_AUDIODEC_ERROR_API_FAIL;
+}
+
+// Decodes one raw AAC frame into d->out (interleaved float, d->channels channels).
+static int32_t audiodec_decode_raw(Audiodec *d, const uint8_t *data, uint32_t size) {
+    const size_t need = (size_t)size + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (d->padded_cap < need) {
+        uint8_t *grown = realloc(d->padded, need);
+        if (!grown) return PS4_AUDIODEC_ERROR_API_FAIL;
+        d->padded = grown;
+        d->padded_cap = need;
+    }
+    memcpy(d->padded, data, size);
+    memset(d->padded + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    av_packet_unref(d->pkt);
+    d->pkt->data = d->padded;
+    d->pkt->size = (int)size;
+    int err = avcodec_send_packet(d->avctx, d->pkt);
+    if (err >= 0) err = avcodec_receive_frame(d->avctx, d->frame);
+    const AVFrame *f = d->frame;
+    if (err >= 0 && ((uint32_t)f->ch_layout.nb_channels != d->channels || f->nb_samples <= 0 ||
+                     (uint32_t)f->nb_samples > AUDIODEC_FRAME ||
+                     (f->format != AV_SAMPLE_FMT_FLTP && f->format != AV_SAMPLE_FMT_FLT))) {
+        err = AVERROR_INVALIDDATA;
+    }
+    if (err < 0) {
+        static _Atomic int warned;
+        if (warned++ < 8) {
+            char msg[AV_ERROR_MAX_STRING_SIZE];
+            fprintf(stderr, "[libSceAudiodec] frame of %u bytes rejected: %s\n", size,
+                    av_make_error_string(msg, sizeof(msg), err));
+        }
+        // Start the next frame from a clean decoder state.
+        avcodec_flush_buffers(d->avctx);
+        av_frame_unref(d->frame);
+        return PS4_AUDIODEC_ERROR_API_FAIL;
+    }
+    const uint32_t n = (uint32_t)f->nb_samples;
+    for (uint32_t ch = 0; ch < d->channels; ch++) {
+        if (f->format == AV_SAMPLE_FMT_FLTP) {
+            const float *src = (const float *)f->extended_data[ch];
+            for (uint32_t i = 0; i < n; i++) d->out[i * d->channels + ch] = src[i];
+        } else {
+            const float *src = (const float *)f->extended_data[0];
+            for (uint32_t i = 0; i < n; i++) d->out[i * d->channels + ch] = src[i * d->channels + ch];
+        }
+    }
+    d->frames = n;
+    av_frame_unref(d->frame);
+    return 0;
+}
+
+#endif
 
 static void store_pcm(void *dst, const float *src, uint32_t n, uint32_t word_size) {
     if (word_size == AUDIODEC_WORD_FLOAT) {
@@ -472,10 +670,9 @@ static int32_t audiodec_decode(GuestContext *ctx, Audiodec *d, uint64_t ctrl_add
         frame_size = h.frame_size - h.header_size;
         consumed = h.frame_size;
     } else {
-        // The first syntactic element of the raw_data_block, per access unit: ID_CPE (1) = 2
-        // channels, anything else (ID_SCE, or a leading DSE/PCE/FIL) = 1. A change rebuilds the
+        // The first channel element of the raw_data_block, per access unit. A change rebuilds the
         // decoder, as a changed ADTS header does.
-        channels = (data[0] >> 5) == 1 ? 2u : 1u;
+        channels = raw_first_element_channels(data, au->data_size);
         frame = data;
         frame_size = au->data_size;
         consumed = au->data_size;

@@ -1,4 +1,3 @@
-#import <Foundation/Foundation.h>
 #include "ps4_keyboard.h"
 #include "ps4_hle_stub.h"
 #include <pthread.h>
@@ -70,7 +69,7 @@ static uint16_t mac_keycode_to_hid(unsigned short macCode) {
         case 0x18: return 0x2E; // =
         case 0x21: return 0x2F; // [
         case 0x1E: return 0x30; // ]
-        case 0x2A: return 0x31; // \
+        case 0x2A: return 0x31; // backslash
         case 0x29: return 0x33; // ;
         case 0x27: return 0x34; // '
         case 0x32: return 0x35; // `

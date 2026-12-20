@@ -2,12 +2,17 @@
 
 // libSceAudioIn, following shadPS4 (src/core/libraries/audio/audioin.cpp and sdl_audio_in.cpp):
 // seven input ports, handles 0x30000000 | type << 16 | port, S16 mono/stereo at 16 or 48 kHz.
-// Each port captures the host default input device through an AudioQueue into a ring buffer;
-// sceAudioInInput blocks until one grain is available.
+// Each port captures the host default input device into a ring buffer (an AudioQueue on macOS,
+// an AAudio input stream on every other host); sceAudioInInput blocks until one grain is
+// available.
 
 #include "ps4_audioin.h"
 #include "ps4_hle_stub.h"
+#if defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
+#else
+#include <aaudio/AAudio.h>
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -24,12 +29,18 @@ typedef struct AudioInPort {
     pthread_mutex_t io;     // serializes sceAudioInInput against sceAudioInClose
     pthread_mutex_t ring_mu;
     pthread_cond_t ring_cv;
-    AudioQueueRef queue;    // NULL: no capture device, reads return silence
+#if defined(__APPLE__)
+    AudioQueueRef queue;
+#else
+    AAudioStream *stream;
+#endif
+    bool capturing;         // false: no capture device, reads return silence
     uint8_t *ring;
     uint32_t ring_cap;
     uint32_t ring_head;     // read position
     uint32_t ring_size;
     uint32_t grain_bytes;
+    uint32_t frame_bytes;   // 2 * channels
     uint32_t samples_num;
     bool device_available;
 } AudioInPort;
@@ -68,6 +79,8 @@ static void ring_read_locked(AudioInPort *p, uint8_t *dst, uint32_t n) {
     p->ring_head = (p->ring_head + n) % p->ring_cap;
     p->ring_size -= n;
 }
+
+#if defined(__APPLE__)
 
 static void capture_callback(void *user, AudioQueueRef queue, AudioQueueBufferRef buffer,
                              const AudioTimeStamp *start, UInt32 npackets,
@@ -113,14 +126,65 @@ static void port_start_capture(AudioInPort *p, uint32_t freq, uint32_t channels)
         return;
     }
     p->queue = q;
+    p->capturing = true;
     p->device_available = true;
 }
 
+#else
+
+// AAudio hands over a block of S16 frames (the capture format is requested exactly).
+static aaudio_data_callback_result_t capture_callback(AAudioStream *stream, void *user, void *audio, int32_t frames) {
+    (void)stream;
+    AudioInPort *p = user;
+    if (frames > 0) {
+        pthread_mutex_lock(&p->ring_mu);
+        ring_write_locked(p, audio, (uint32_t)frames * p->frame_bytes);
+        pthread_cond_broadcast(&p->ring_cv);
+        pthread_mutex_unlock(&p->ring_mu);
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+// Starts capture from the default input device; on failure the port stays silent.
+static void port_start_capture(AudioInPort *p, uint32_t freq, uint32_t channels) {
+    AAudioStreamBuilder *builder = NULL;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) return;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
+    AAudioStreamBuilder_setSampleRate(builder, (int32_t)freq);
+    AAudioStreamBuilder_setChannelCount(builder, (int32_t)channels);
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(builder, capture_callback, p);
+    AAudioStream *stream = NULL;
+    aaudio_result_t rc = AAudioStreamBuilder_openStream(builder, &stream);
+    AAudioStreamBuilder_delete(builder);
+    if (rc != AAUDIO_OK) {
+        // Android needs the RECORD_AUDIO permission here; without it the port stays silent.
+        fprintf(stderr, "[AudioIn] opening the capture stream failed: %s\n", AAudio_convertResultToText(rc));
+        return;
+    }
+    rc = AAudioStream_requestStart(stream);
+    if (rc != AAUDIO_OK) {
+        fprintf(stderr, "[AudioIn] starting capture failed: %s\n", AAudio_convertResultToText(rc));
+        AAudioStream_close(stream);
+        return;
+    }
+    p->stream = stream;
+    p->capturing = true;
+    p->device_available = true;
+}
+
+#endif
+
 static void port_destroy(AudioInPort *p) {
+#if defined(__APPLE__)
     if (p->queue) {
         AudioQueueStop(p->queue, true);
         AudioQueueDispose(p->queue, true);
     }
+#else
+    if (p->stream) AAudioStream_close(p->stream); // stops the stream and waits for a running callback
+#endif
     pthread_cond_destroy(&p->ring_cv);
     pthread_mutex_destroy(&p->ring_mu);
     pthread_mutex_destroy(&p->io);
@@ -171,7 +235,8 @@ int32_t sceAudioInOpen(int32_t userId, uint32_t type, uint32_t index, uint32_t l
         return ORBIS_AUDIO_IN_ERROR_OUT_OF_MEMORY;
     }
     p->samples_num = len;
-    p->grain_bytes = len * 2 * channels;
+    p->frame_bytes = 2 * channels;
+    p->grain_bytes = len * p->frame_bytes;
     // Half a second of audio, and never less than four grains.
     p->ring_cap = freq / 2 * 2 * channels;
     if (p->ring_cap < 4 * p->grain_bytes) p->ring_cap = 4 * p->grain_bytes;
@@ -250,7 +315,7 @@ int32_t sceAudioInInput(int32_t handle, void *dest) {
         return err;
     }
     int32_t frames;
-    if (!p->queue) {
+    if (!p->capturing) {
         memset(dest, 0, p->grain_bytes);
         frames = (int32_t)p->samples_num;
     } else {

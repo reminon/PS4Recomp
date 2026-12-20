@@ -3,6 +3,7 @@
 // shadNet client, following shadPS4 src/shadnet/client.cpp; see shadnet_client.h.
 
 #include "shadnet_client.h"
+#include "ps4_platform.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -324,7 +325,7 @@ static bool send_all(ShadNetClient *c, const uint8_t *data, size_t len) {
     size_t sent = 0;
     bool ok = fd >= 0;
     while (ok && sent < len) {
-        const ssize_t r = send(fd, data + sent, len - sent, 0);
+        const ssize_t r = send(fd, data + sent, len - sent, PS4_MSG_NOSIGNAL);
         if (r < 0 && errno == EINTR) continue;
         if (r < 0) {
             fprintf(stderr, "[shadNet] send() failed: %s\n", strerror(errno));
@@ -365,8 +366,7 @@ static bool do_connect(ShadNetClient *c) {
     pthread_mutex_lock(&c->sock_mutex);
     c->sock = fd;
     pthread_mutex_unlock(&c->sock_mutex);
-    const int nosigpipe = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+    ps4_socket_suppress_sigpipe(fd);
     const int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     const int cr = connect(fd, res->ai_addr, res->ai_addrlen);
@@ -813,7 +813,7 @@ static void dispatch_packet(ShadNetClient *c, uint8_t type, uint16_t cmd, uint64
 
 static void *reader_thread(void *arg) {
     ShadNetClient *c = arg;
-    pthread_setname_np("ShadNet:Reader");
+    ps4_thread_set_self_name("ShadNet:Reader");
     t_reader_thread = true;
     const int fd = c->sock;
     uint8_t *buf = NULL;
@@ -853,7 +853,7 @@ static void *reader_thread(void *arg) {
 
 static void *writer_thread(void *arg) {
     ShadNetClient *c = arg;
-    pthread_setname_np("ShadNet:Writer");
+    ps4_thread_set_self_name("ShadNet:Writer");
     for (;;) {
         pthread_mutex_lock(&c->queue_mutex);
         while (!atomic_load(&c->terminate) && atomic_load(&c->connected) && !c->queue_head) {
@@ -879,7 +879,7 @@ static void *writer_thread(void *arg) {
 
 static void *connect_thread(void *arg) {
     ShadNetClient *c = arg;
-    pthread_setname_np("ShadNet:Connect");
+    ps4_thread_set_self_name("ShadNet:Connect");
     bool connected = false;
     uint32_t backoff = SHADNET_CONNECT_RETRY_BACKOFF_MS;
     for (uint32_t attempt = 1; attempt <= SHADNET_CONNECT_MAX_ATTEMPTS && !atomic_load(&c->terminate); attempt++) {
@@ -997,8 +997,7 @@ ShadNetProbeResult shadnet_probe(const char *host, uint16_t port, uint32_t timeo
         freeaddrinfo(res);
         return SHADNET_PROBE_UNREACHABLE;
     }
-    const int nosigpipe = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+    ps4_socket_suppress_sigpipe(fd);
     const int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     const int cr = connect(fd, res->ai_addr, res->ai_addrlen);

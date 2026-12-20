@@ -1,5 +1,6 @@
 // Present queue and pacing policy (see ps4_present_queue.h).
 #include "ps4_present_queue.h"
+#include "ps4_platform.h"
 #include "ps4_vblank_clock.h"
 
 #include <math.h>
@@ -275,7 +276,7 @@ static bool wait_until(ps4_present_queue *q, double deadline) {
     struct timespec rel;
     rel.tv_sec = (time_t)left;
     rel.tv_nsec = (long)((left - (double)rel.tv_sec) * 1e9);
-    pthread_cond_timedwait_relative_np(&q->cv, &q->mu, &rel);
+    ps4_cond_timedwait_rel(&q->cv, &q->mu, &rel);
     return true;
 }
 

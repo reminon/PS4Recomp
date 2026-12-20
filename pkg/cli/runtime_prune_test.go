@@ -16,7 +16,7 @@ func TestPruneStaleRuntime(t *testing.T) {
 	src := fstest.MapFS{
 		"modules/libSceRtc/ps4_rtc.c":      {Data: []byte("x")},
 		"modules/libSceRtc/ps4_rtc.h":      {Data: []byte("x")},
-		"modules/libScePad/ps4_keyboard.m": {Data: []byte("x")},
+		"modules/libScePad/ps4_keyboard.c": {Data: []byte("x")},
 	}
 	dst := t.TempDir()
 	files := map[string]bool{ // path -> kept

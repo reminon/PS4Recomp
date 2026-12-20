@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"ps4-recomp/pkg/target"
 )
 
 // The guest keeps r8-r15 in x8-x15, which AAPCS64 treats as caller-saved. A job worker's scan
@@ -83,7 +85,11 @@ func TestSpinPausePreservesGuestRegisters(t *testing.T) {
 	}
 	dir := t.TempDir()
 	asm, c, bin := filepath.Join(dir, "tramp.s"), filepath.Join(dir, "harness.c"), filepath.Join(dir, "harness")
-	if err := os.WriteFile(asm, []byte(trampolineAsm), 0o644); err != nil {
+	src, err := renderTrampoline(target.DarwinARM64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(asm, src, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(c, []byte(spinPauseHarness), 0o644); err != nil {

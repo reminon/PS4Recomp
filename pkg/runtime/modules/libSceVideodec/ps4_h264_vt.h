@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Shared H.264 / HEVC decode core on VideoToolbox, used by libSceVideodec (TLOU), libSceVdecsw
+// Shared H.264 / HEVC decode core on VideoToolbox (macOS) or FFmpeg's libavcodec (every other
+// host), used by libSceVideodec (TLOU), libSceVdecsw
 // (Uncharted 4) and libSceVideodec2. It takes Annex-B access units and hands out decoded
 // pictures in display order. The codec is chosen when the decoder is created; the h264vt_
 // names predate HEVC support.
@@ -109,7 +110,7 @@ typedef struct H264AuFlags {
 } H264AuFlags;
 
 typedef struct H264VtFrame {
-    void *pixbuf; // CVPixelBufferRef (NV12 8- or 10-bit, video range); NULL for an error picture
+    void *pixbuf; // CVPixelBufferRef (NV12 8- or 10-bit, video range) on macOS, AVFrame * elsewhere; NULL for an error picture
     bool error;   // the access unit could not be decoded; width/height come from its SPS (0 if none)
     uint32_t width;
     uint32_t height;

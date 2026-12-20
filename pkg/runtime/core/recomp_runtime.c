@@ -4,6 +4,7 @@
 #include "ps4_vfs.h"
 #include "ps4_log.h"
 #include "ps4_quit.h"
+#include "ps4_platform.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -49,11 +50,10 @@ int ps4_host_crashing(void) { return g_crashing; }
 // was blocked in one.
 static void crash_report_source(int sig, const siginfo_t *si, const void *ucontext) {
   char name[64] = "";
-  pthread_getname_np(pthread_self(), name, sizeof name);
-  uint64_t tid = 0;
-  pthread_threadid_np(NULL, &tid);
+  ps4_thread_get_name(pthread_self(), name, sizeof name);
+  const uint64_t tid = ps4_host_thread_id();
   fprintf(stderr, "Signal %d on host thread %llu '%s'%s\n", sig, (unsigned long long)tid, name,
-          pthread_main_np() ? " (the main thread)" : "");
+          ps4_host_is_main_thread() ? " (the main thread)" : "");
 #if defined(__APPLE__) && defined(__arm64__)
   const arm_exception_state64_t *es = &((const ucontext_t *)ucontext)->uc_mcontext->__es;
   const uint32_t esr = es->__esr;
@@ -2060,7 +2060,7 @@ void recomp_unsupported_instruction(uint64_t rip, uint64_t fn_entry, const char 
 
 static _Atomic uint64_t g_hitch_ns[PS4_HITCH_KINDS];
 
-uint64_t ps4_hitch_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+uint64_t ps4_hitch_now_ns(void) { return ps4_host_uptime_ns(); }
 
 void ps4_hitch_add_ns(int kind, uint64_t ns) {
   if ((unsigned)kind < PS4_HITCH_KINDS) atomic_fetch_add_explicit(&g_hitch_ns[kind], ns, memory_order_relaxed);
@@ -2151,7 +2151,7 @@ static void *user_quit_thread(void *arg) {
 }
 
 void ps4_host_quit_user(int code) {
-  const bool main_thread = pthread_main_np() != 0;
+  const bool main_thread = ps4_host_is_main_thread();
   if (atomic_exchange(&g_user_quit, true)) {
     if (main_thread) return; // the quit is under way on its own thread
     for (;;) pause();

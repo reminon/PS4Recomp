@@ -3,6 +3,7 @@
 // Guest <-> host translation: shadPS4 libraries/net/net_translate.cpp.
 
 #include "ps4_net_translate.h"
+#include "ps4_platform.h"
 #include "ps4_net_host.h"
 
 #include <netinet/in.h>
@@ -79,7 +80,7 @@ int ps4_net_to_host_sockaddr(const OrbisNetSockaddr *addr, uint32_t addrlen, str
         OrbisNetSockaddrIn in;
         memcpy(&in, addr, sizeof(in)); // may be unaligned
         struct sockaddr_in *host = (struct sockaddr_in *)out;
-        host->sin_len = sizeof(*host);
+        PS4_SET_SIN_LEN(host, sizeof(*host));
         host->sin_family = AF_INET;
         host->sin_port = in.sin_port;
         memcpy(&host->sin_addr, &in.sin_addr, sizeof(in.sin_addr));
@@ -91,7 +92,7 @@ int ps4_net_to_host_sockaddr(const OrbisNetSockaddr *addr, uint32_t addrlen, str
         OrbisNetSockaddrIn6 in6;
         memcpy(&in6, addr, sizeof(in6));
         struct sockaddr_in6 *host = (struct sockaddr_in6 *)out;
-        host->sin6_len = sizeof(*host);
+        PS4_SET_SIN6_LEN(host, sizeof(*host));
         host->sin6_family = AF_INET6;
         host->sin6_port = in6.sin6_port;
         host->sin6_flowinfo = in6.sin6_flowinfo;
@@ -110,7 +111,7 @@ int ps4_net_to_host_sockaddr(const OrbisNetSockaddr *addr, uint32_t addrlen, str
         memcpy(host->sun_path, path, path_len);
         host->sun_path[path_len] = '\0';
         *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len + 1);
-        host->sun_len = (uint8_t)*out_len;
+        PS4_SET_SUN_LEN(host, *out_len);
         return 0;
     }
     default:
@@ -128,7 +129,7 @@ void ps4_net_to_orbis_sockaddr(const struct sockaddr *addr, socklen_t len, Orbis
         const struct sockaddr_in *host = (const struct sockaddr_in *)addr;
         OrbisNetSockaddrIn in;
         memset(&in, 0, sizeof(in));
-        in.sin_len = sizeof(in);
+        PS4_SET_SIN_LEN(&in, sizeof(in));
         in.sin_family = ORBIS_NET_AF_INET;
         in.sin_port = host->sin_port;
         memcpy(&in.sin_addr, &host->sin_addr, sizeof(in.sin_addr));
@@ -137,7 +138,7 @@ void ps4_net_to_orbis_sockaddr(const struct sockaddr *addr, socklen_t len, Orbis
         const struct sockaddr_in6 *host = (const struct sockaddr_in6 *)addr;
         OrbisNetSockaddrIn6 in6;
         memset(&in6, 0, sizeof(in6));
-        in6.sin6_len = sizeof(in6);
+        PS4_SET_SIN6_LEN(&in6, sizeof(in6));
         in6.sin6_family = ORBIS_NET_AF_INET6;
         in6.sin6_port = host->sin6_port;
         in6.sin6_flowinfo = host->sin6_flowinfo;
@@ -149,7 +150,7 @@ void ps4_net_to_orbis_sockaddr(const struct sockaddr *addr, socklen_t len, Orbis
         const struct sockaddr_un *host = (const struct sockaddr_un *)addr;
         OrbisNetSockaddrUn un;
         memset(&un, 0, sizeof(un));
-        un.sun_len = sizeof(un);
+        PS4_SET_SUN_LEN(&un, sizeof(un));
         un.sun_family = ORBIS_NET_AF_UNIX;
         const socklen_t offset = (socklen_t)offsetof(struct sockaddr_un, sun_path);
         if (len > offset) {
@@ -304,7 +305,7 @@ void ps4_net_to_orbis_p2p_address(const Ps4P2PEndpoint *endpoint, uint16_t port,
                                   uint32_t *addrlen) {
     OrbisNetSockaddrIn in;
     memset(&in, 0, sizeof(in));
-    in.sin_len = sizeof(in);
+    PS4_SET_SIN_LEN(&in, sizeof(in));
     in.sin_family = ORBIS_NET_AF_INET;
     in.sin_addr = endpoint->addr;
     if (!stream) {

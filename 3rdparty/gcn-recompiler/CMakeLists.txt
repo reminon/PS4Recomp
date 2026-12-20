@@ -35,11 +35,14 @@ set(GCN_SOURCES
     src/video_core/amdgpu/pixel_format.cpp
     src/compat/shim.cpp
     src/api/gcn_recompiler.cpp
-    src/api/gcn_msl.cpp
     src/api/gcn_spirv_geometry.cpp
     src/api/gcn_shader_cache.cpp
-    src/api/gcn_rectlist.cpp
 )
+# The SPIR-V -> MSL helpers need SPIRV-Cross; a build without it (Android: the SPIR-V goes to
+# Vulkan as it is) leaves them out.
+if (GCN_BUILD_MSL)
+    list(APPEND GCN_SOURCES src/api/gcn_msl.cpp src/api/gcn_rectlist.cpp)
+endif()
 
 # Build identity for persistent shader caches (gcn_shader_cache_id): a hash of every source that
 # influences the translation output, regenerated whenever one of them changes.

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"ps4-recomp/pkg/target"
 )
 
 func touch(t *testing.T, path string, mode os.FileMode) {
@@ -146,7 +148,7 @@ func TestNinjaBuildPathsWithSpace(t *testing.T) {
 	inc := filepath.Join(root, "engine", "3rdparty", "it's lib")
 	src := filepath.Join(outDir, "src a", "x.c")
 	touch(t, src, 0o644)
-	if err := generateNinjaBuild([]string{src}, outDir, []string{inc}, filepath.Join(outDir, "ps4 app"), "2", false, false); err != nil {
+	if err := generateNinjaBuild([]string{src}, outDir, []string{inc}, filepath.Join(outDir, "ps4 app"), target.DarwinARM64, "2", false, false); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(outDir, "build.ninja"))
@@ -174,6 +176,49 @@ func TestNinjaBuildPathsWithSpace(t *testing.T) {
 	for _, want := range []string{"build src$ a/x.o: compile_c src$ a/x.c\n", "build ps4$ app: link_bin src$ a/x.o", "default ps4$ app\n"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("build.ninja lacks %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestGenerateNinjaBuildAndroid(t *testing.T) {
+	ndk := t.TempDir()
+	bin := filepath.Join(ndk, "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cc := filepath.Join(bin, "aarch64-linux-android33-clang")
+	for _, f := range []string{cc, cc + "++"} {
+		if err := os.WriteFile(f, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("ANDROID_NDK_HOME", ndk)
+
+	outDir := t.TempDir()
+	var srcs []string
+	for _, name := range []string{"a.c", "b.s", "c.mm", "d.m"} {
+		p := filepath.Join(outDir, name)
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srcs = append(srcs, p)
+	}
+	if err := generateNinjaBuild(srcs, outDir, nil, filepath.Join(outDir, "libps4_app.so"), target.AndroidARM64, "2", false, false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(outDir, "build.ninja"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	for _, want := range []string{cc + " -MD", "-march=armv8.5-a", "-fPIC", "-DRECOMP_ARM64_ASM=1", "-shared", "max-page-size=16384", "build a.o: compile_c a.c", "build b.o: compile_s b.s", "build libps4_app.so: link_bin a.o b.o\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("build.ninja lacks %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"-framework", "apple-darwin", "compile_m", "c.mm", "d.m", "-lcurl"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("build.ninja holds %q:\n%s", bad, got)
 		}
 	}
 }

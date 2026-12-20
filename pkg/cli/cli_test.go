@@ -338,3 +338,20 @@ func TestBundleDylibDependenciesRpathAndLoaderPath(t *testing.T) {
 		t.Fatalf("bundled app execution failed: %v\n%s", err, out)
 	}
 }
+
+func TestParseArgsTarget(t *testing.T) {
+	cfg, err := ParseArgs([]string{"eboot.bin"})
+	if err != nil || cfg.Target.String() != "darwin-arm64" {
+		t.Fatalf("default: target %v, err %v; want darwin-arm64", cfg, err)
+	}
+	cfg, err = ParseArgs([]string{"eboot.bin", "--target", "android-arm64", "-compile=false"})
+	if err != nil || cfg.Target.String() != "android-arm64" {
+		t.Fatalf("android-arm64 without compile: target %v, err %v", cfg, err)
+	}
+	if _, err = ParseArgs([]string{"eboot.bin", "-target=android-arm64"}); err == nil || !strings.Contains(err.Error(), "compile=false") {
+		t.Fatalf("android-arm64 with compile: err %v, want the not-implemented error", err)
+	}
+	if _, err = ParseArgs([]string{"eboot.bin", "-target=plan9-mips"}); err == nil || !strings.Contains(err.Error(), "darwin-arm64") {
+		t.Fatalf("unknown target: err %v, want one listing the valid names", err)
+	}
+}

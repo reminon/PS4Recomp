@@ -1,7 +1,7 @@
 #include "ps4_fiber.h"
 #include "ps4_threading.h"
 #include <errno.h>
-#include <mach/mach_time.h>
+#include "ps4_platform.h"
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -159,14 +159,14 @@ static void baton_destroy(FiberBaton *b) {
 }
 
 static void baton_post(FiberBaton *b, int kind) {
-  const uint64_t t0 = mach_absolute_time();
+  const uint64_t t0 = ps4_host_ticks();
   pthread_mutex_lock(&b->mutex);
   b->ready = true;
   b->kind = (uint8_t)kind;
   b->post_t = t0;
   pthread_cond_signal(&b->cond);
   pthread_mutex_unlock(&b->mutex);
-  atomic_fetch_add_explicit(&g_fstat_post_ticks, mach_absolute_time() - t0, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_fstat_post_ticks, ps4_host_ticks() - t0, memory_order_relaxed);
 }
 
 static void baton_wait(FiberBaton *b) {
@@ -181,10 +181,10 @@ static void baton_wait(FiberBaton *b) {
   const uint64_t post_t = b->post_t;
   pthread_mutex_unlock(&b->mutex);
   if (kind == FSTAT_NONE) return;
-  uint64_t now = mach_absolute_time();
+  uint64_t now = ps4_host_ticks();
   if (g_fiber_extra_ticks) {
     const uint64_t until = now + g_fiber_extra_ticks;
-    while ((now = mach_absolute_time()) < until) {
+    while ((now = ps4_host_ticks()) < until) {
     }
   }
   const uint64_t dt = now - post_t;
@@ -196,9 +196,7 @@ static void baton_wait(FiberBaton *b) {
 }
 
 static void fiber_global_init(void) {
-  mach_timebase_info_data_t tb;
-  mach_timebase_info(&tb);
-  g_ticks_per_us = 1000.0 * tb.denom / tb.numer;
+  g_ticks_per_us = ps4_host_ticks_per_us();
   const char *e = getenv("PS4_FIBER_THREADS");
   g_fiber_threads = e && atoi(e) > 0;
   fprintf(stderr, "[ps4-fiber] fibers run %s\n",
@@ -543,10 +541,20 @@ static void *fiber_host_main(void *arg) {
 __attribute__((visibility("hidden"))) void ps4_fiber_ctx_switch(void **save_sp, void *load_sp);
 __attribute__((visibility("hidden"))) extern const char ps4_fiber_co_trampoline[];
 
+// Mach-O prefixes C symbols with an underscore and hides one with .private_extern; ELF has neither
+// the prefix nor that directive (.globl plus .hidden).
+#if defined(__APPLE__)
+#define FIBER_ASM_SYM(name) "_" name
+#define FIBER_ASM_HIDDEN(name) ".private_extern _" name "\n"
+#else
+#define FIBER_ASM_SYM(name) name
+#define FIBER_ASM_HIDDEN(name) ".globl " name "\n.hidden " name "\n"
+#endif
+
 __asm__(".text\n"
         ".p2align 4\n"
-        ".private_extern _ps4_fiber_ctx_switch\n"
-        "_ps4_fiber_ctx_switch:\n"
+        FIBER_ASM_HIDDEN("ps4_fiber_ctx_switch")
+        FIBER_ASM_SYM("ps4_fiber_ctx_switch") ":\n"
         "  sub sp, sp, #160\n"
         "  stp x19, x20, [sp, #0]\n"
         "  stp x21, x22, [sp, #16]\n"
@@ -574,8 +582,8 @@ __asm__(".text\n"
         "  add sp, sp, #160\n"
         "  ret\n"
         ".p2align 4\n"
-        ".private_extern _ps4_fiber_co_trampoline\n"
-        "_ps4_fiber_co_trampoline:\n"
+        FIBER_ASM_HIDDEN("ps4_fiber_co_trampoline")
+        FIBER_ASM_SYM("ps4_fiber_co_trampoline") ":\n"
         "  mov x0, x19\n"
         "  blr x20\n"
         "  brk #0xf1\n");

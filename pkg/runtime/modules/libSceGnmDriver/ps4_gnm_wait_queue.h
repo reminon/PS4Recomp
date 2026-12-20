@@ -1,5 +1,5 @@
 // A command queue whose submissions run in order and can stop at a WAIT_REG_MEM (the compute
-// queues of ps4_gnm_metal.mm). Kept free of Metal and guest state so the scheduling rules are
+// queues of ps4_gnm_cp.cpp). Kept free of Metal and guest state so the scheduling rules are
 // testable (tests/host/gnm_compute_wait_test.cc).
 #pragma once
 #include <stdint.h>

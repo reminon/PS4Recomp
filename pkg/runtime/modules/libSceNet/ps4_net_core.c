@@ -463,7 +463,7 @@ static void epoll_destroy_obj(NetObject *o) {
     free(ep->regs);
     free(ep->hups);
     pthread_mutex_destroy(&ep->mutex);
-    table_unreserve(ep->host.kq);
+    table_unreserve(ep->host.handle);
     ps4_net_host_epoll_destroy(&ep->host);
     free(ep);
 }
@@ -1570,7 +1570,7 @@ int64_t ps4_net_epoll_create(void) {
     ep->hdr.generation = atomic_fetch_add(&g_next_generation, 1);
     ep->hdr.destroy = epoll_destroy_obj;
     pthread_mutex_init(&ep->mutex, NULL);
-    const int64_t r = table_insert(ep->host.kq, &ep->hdr, false, false);
+    const int64_t r = table_insert(ep->host.handle, &ep->hdr, false, false);
     if (r < 0) {
         pthread_mutex_destroy(&ep->mutex);
         ps4_net_host_epoll_destroy(&ep->host);

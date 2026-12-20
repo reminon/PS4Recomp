@@ -6,4 +6,9 @@
 // from several threads.
 void ps4_log_drain_sync(double timeout_s);
 
+// Makes `fd` the file stdout and stderr end up in, and leaves them writing to it directly (the
+// asynchronous pipes end here: what a crash would lose in them is what is needed most). For a host
+// that opens its log after the library loaded, when the pipes already stand in for fd 1 and 2.
+void ps4_log_redirect_to_fd(int fd);
+
 #endif

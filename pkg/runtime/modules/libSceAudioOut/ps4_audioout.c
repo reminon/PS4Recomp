@@ -66,6 +66,9 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <mach/mach_time.h>
 #endif
+#ifdef __ANDROID__
+#include <aaudio/AAudio.h>
+#endif
 
 #define MAX_AUDIO_PORTS 25
 #define AUDIO_RATE 48000
@@ -220,6 +223,9 @@ static pthread_cond_t g_dump_wake = PTHREAD_COND_INITIALIZER;     // frames were
 
 #ifdef __APPLE__
 static AudioComponentInstance g_unit = NULL;
+#endif
+#ifdef __ANDROID__
+static AAudioStream *g_aaudio = NULL; // under g_audio_lock (the callbacks use the stream they are given)
 #endif
 
 #ifdef __APPLE__
@@ -771,6 +777,93 @@ static OSStatus audio_render_cb(void *inRefCon, AudioUnitRenderActionFlags *ioAc
 }
 #endif
 
+#ifdef __ANDROID__
+// AAudio output: float32 stereo at 48 kHz, low latency, shared. The data callback mixes the port
+// rings exactly as the CoreAudio render callback does; AAudio converts to the device's format and
+// rate. A stream whose device went away (a headset unplugged) is opened again from a thread of its
+// own: the error callback may not close its own stream.
+static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *stream, void *user, void *audio_data,
+                                                    int32_t num_frames) {
+  (void)stream;
+  (void)user;
+  pthread_mutex_lock(&g_audio_lock);
+  audio_mix((float *)audio_data, (uint32_t)num_frames);
+  g_render_calls++;
+  g_render_frames += (uint64_t)num_frames;
+  g_last_render_us = get_time_micros();
+  // The callback runs when the device wants these frames: they are played from about now.
+  const uint64_t t0 = g_last_render_us;
+  g_dev_end_us = t0 + (uint64_t)num_frames * 1000000ULL / AUDIO_RATE;
+  dump_write((const float *)audio_data, (uint32_t)num_frames, t0);
+  pthread_cond_broadcast(&g_audio_cond);
+  pthread_mutex_unlock(&g_audio_lock);
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static bool aaudio_open_stream(AudioLogBuf *b);
+
+static void *aaudio_reopen_main(void *arg) {
+  (void)arg;
+  AudioLogBuf log;
+  memset(&log, 0, sizeof(log));
+  pthread_mutex_lock(&g_audio_lock);
+  if (g_aaudio) {
+    AAudioStream_close(g_aaudio);
+    g_aaudio = NULL;
+  }
+  aaudio_open_stream(&log);
+  pthread_mutex_unlock(&g_audio_lock);
+  logbuf_flush(&log);
+  return NULL;
+}
+
+static void aaudio_error_cb(AAudioStream *stream, void *user, aaudio_result_t error) {
+  (void)stream;
+  (void)user;
+  if (error != AAUDIO_ERROR_DISCONNECTED) return;
+  pthread_t t;
+  if (pthread_create(&t, NULL, aaudio_reopen_main, NULL) == 0) pthread_detach(t);
+}
+
+// Opens and starts the stream. g_audio_lock held. Lines go to `b`.
+static bool aaudio_open_stream(AudioLogBuf *b) {
+  AAudioStreamBuilder *builder = NULL;
+  aaudio_result_t r = AAudio_createStreamBuilder(&builder);
+  if (r != AAUDIO_OK) {
+    logbuf_add(b, "[AudioOut] AAudio_createStreamBuilder failed: %s\n", AAudio_convertResultToText(r));
+    return false;
+  }
+  AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+  AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+  AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+  AAudioStreamBuilder_setChannelCount(builder, 2);
+  AAudioStreamBuilder_setSampleRate(builder, AUDIO_RATE);
+  AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+  AAudioStreamBuilder_setDataCallback(builder, aaudio_data_cb, NULL);
+  AAudioStreamBuilder_setErrorCallback(builder, aaudio_error_cb, NULL);
+  AAudioStream *stream = NULL;
+  r = AAudioStreamBuilder_openStream(builder, &stream);
+  AAudioStreamBuilder_delete(builder);
+  if (r != AAUDIO_OK) {
+    logbuf_add(b, "[AudioOut] AAudio openStream failed: %s\n", AAudio_convertResultToText(r));
+    return false;
+  }
+  r = AAudioStream_requestStart(stream);
+  if (r != AAUDIO_OK) {
+    logbuf_add(b, "[AudioOut] AAudio requestStart failed: %s\n", AAudio_convertResultToText(r));
+    AAudioStream_close(stream);
+    return false;
+  }
+  g_aaudio = stream;
+  g_host_running = true;
+  g_last_render_us = get_time_micros();
+  logbuf_add(b, "[AudioOut] AAudio output started (float32 stereo %d Hz, %d-frame burst, %d Hz granted)\n", AUDIO_RATE,
+             (int)AAudioStream_getFramesPerBurst(stream), (int)AAudioStream_getSampleRate(stream));
+  return true;
+}
+#endif
+
 // Headless output device (PS4_AUDIO_NULL): consumes and mixes the port rings
 // at the device rate (48 kHz, 512-frame periods) without playing anything.
 // Period k is mixed at start + k * 512 / 48000 s, so dump frame n is the device
@@ -924,6 +1017,8 @@ static void audio_host_start(AudioLogBuf *b) {
   logbuf_add(b, "[AudioOut] host output started (default device, float32 stereo 48 kHz, %u-frame "
                 "device period)\n",
              (unsigned)period);
+#elif defined(__ANDROID__)
+  aaudio_open_stream(b);
 #endif
 }
 

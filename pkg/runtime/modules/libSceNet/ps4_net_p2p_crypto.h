@@ -2,7 +2,7 @@
 
 // P2P payload protection, after shadPS4 (core/net/p2p_crypto.cpp): AES-128-CFB128 with a 4-byte
 // IV seed repeated over the IV, and a signature that is the first 4 bytes of HMAC-SHA1 over the
-// (encrypted) body. CommonCrypto stands in for OpenSSL.
+// (encrypted) body. The runtime crypto shim stands in for OpenSSL.
 //
 // Protected layout: [iv seed 4, if encrypted][signature 4, if signed][body]
 

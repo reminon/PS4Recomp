@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ps4_game_key.h"
+#include "ps4_platform.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
@@ -67,14 +68,15 @@ bool ps4_find_save_dir_by_title_id(const char *base_dir, const char *title_id, c
         struct stat st;
         if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
         // Newest wins; equal times fall back to the greater name so the pick is deterministic.
-        bool newer = st.st_mtimespec.tv_sec != best_mtime.tv_sec
-                         ? st.st_mtimespec.tv_sec > best_mtime.tv_sec
-                         : st.st_mtimespec.tv_nsec != best_mtime.tv_nsec
-                               ? st.st_mtimespec.tv_nsec > best_mtime.tv_nsec
+        const struct timespec mtime = ps4_stat_mtime(&st);
+        bool newer = mtime.tv_sec != best_mtime.tv_sec
+                         ? mtime.tv_sec > best_mtime.tv_sec
+                         : mtime.tv_nsec != best_mtime.tv_nsec
+                               ? mtime.tv_nsec > best_mtime.tv_nsec
                                : strcmp(path, best) > 0;
         if (best[0] == '\0' || newer) {
             memcpy(best, path, (size_t)pn + 1);
-            best_mtime = st.st_mtimespec;
+            best_mtime = mtime;
         }
     }
     closedir(d);

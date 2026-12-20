@@ -3,19 +3,25 @@
 // libSceJpegEnc, ported from shadPS4 (src/core/libraries/jpeg/jpegenc.cpp): the same create and
 // encode parameter checks, handle layout and memory size. shadPS4 stops after the checks and
 // reports the whole output buffer as the JPEG without writing it; this port encodes with the
-// macOS ImageIO JPEG encoder:
+// macOS ImageIO JPEG encoder (libjpeg-turbo on every other host):
 //  * compression_ratio is used as the quality in percent (1..100, 0 counts as 100);
 //  * the encoder chooses its own chroma subsampling, and restart_interval / the MJPEG mode
 //    are not applied;
 //  * a JPEG larger than jpeg_size fails with INVALID_SIZE and nothing is written.
 
 #include "ps4_jpegenc.h"
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
-#include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
+#else
+#include <jpeglib.h>
+#include <setjmp.h>
+#endif
 
 #define JPEG_ENC_MAX_IMAGE_DIMENSION 0xFFFFu
 #define JPEG_ENC_MAX_IMAGE_PITCH 0xFFFFFFFu
@@ -136,6 +142,8 @@ static void yuyv_to_rgbx(const uint8_t *src, uint32_t pitch, uint32_t width, uin
     }
 }
 
+#if defined(__APPLE__)
+
 // A CGImage over the guest pixels (YUYV goes through *converted, which the caller frees).
 static CGImageRef create_source_image(const OrbisJpegEncEncodeParam *p, const uint8_t *pixels, uint8_t **converted) {
     size_t bits_per_pixel = 32;
@@ -175,6 +183,123 @@ static CGImageRef create_source_image(const OrbisJpegEncEncodeParam *p, const ui
     return img;
 }
 
+// Encodes the guest pixels as a JPEG of the given quality (1..100) into a malloc'd buffer.
+static bool jpeg_compress(const OrbisJpegEncEncodeParam *p, const uint8_t *pixels, uint32_t quality_percent,
+                          uint8_t **out_data, size_t *out_len) {
+    uint8_t *converted = NULL;
+    CGImageRef img = create_source_image(p, pixels, &converted);
+    if (!img) {
+        free(converted);
+        return false;
+    }
+    CFMutableDataRef out = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    CGImageDestinationRef dest = out ? CGImageDestinationCreateWithData(out, CFSTR("public.jpeg"), 1, NULL) : NULL;
+    bool ok = false;
+    if (dest) {
+        const double quality = quality_percent / 100.0;
+        CFNumberRef q = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &quality);
+        const void *keys[] = {kCGImageDestinationLossyCompressionQuality};
+        const void *vals[] = {q};
+        CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                   &kCFTypeDictionaryValueCallBacks);
+        CGImageDestinationAddImage(dest, img, props);
+        const bool finished = CGImageDestinationFinalize(dest);
+        CFRelease(props);
+        CFRelease(q);
+        CFRelease(dest);
+        if (finished) {
+            const CFIndex len = CFDataGetLength(out);
+            *out_data = malloc((size_t)len);
+            if (*out_data) {
+                memcpy(*out_data, CFDataGetBytePtr(out), (size_t)len);
+                *out_len = (size_t)len;
+                ok = true;
+            }
+        }
+    }
+    if (out) CFRelease(out);
+    CGImageRelease(img);
+    free(converted);
+    return ok;
+}
+
+#else
+
+typedef struct JpegErrorMgr {
+    struct jpeg_error_mgr pub;
+    jmp_buf jump;
+} JpegErrorMgr;
+
+static void jpeg_error_exit_jump(j_common_ptr cinfo) {
+    longjmp(((JpegErrorMgr *)cinfo->err)->jump, 1);
+}
+
+static void jpeg_output_message_ignore(j_common_ptr cinfo) {
+    (void)cinfo;
+}
+
+// Encodes the guest pixels as a JPEG of the given quality (1..100) into a malloc'd buffer.
+static bool jpeg_compress(const OrbisJpegEncEncodeParam *p, const uint8_t *pixels, uint32_t quality_percent,
+                          uint8_t **out_data, size_t *out_len) {
+    uint8_t *converted = NULL;
+    size_t pitch = p->image_pitch;
+    J_COLOR_SPACE in_space = JCS_EXT_RGBX;
+    int in_components = 4;
+    switch (p->pixel_format) {
+    case ORBIS_JPEG_ENC_PIXEL_FORMAT_B8G8R8A8:
+        in_space = JCS_EXT_BGRX;
+        break;
+    case ORBIS_JPEG_ENC_PIXEL_FORMAT_Y8:
+        in_space = JCS_GRAYSCALE;
+        in_components = 1;
+        break;
+    case ORBIS_JPEG_ENC_PIXEL_FORMAT_Y8U8Y8V8:
+        converted = malloc((size_t)p->image_width * p->image_height * 4);
+        if (!converted) return false;
+        yuyv_to_rgbx(pixels, p->image_pitch, p->image_width, p->image_height, converted);
+        pixels = converted;
+        pitch = (size_t)p->image_width * 4;
+        break;
+    default:
+        break;
+    }
+
+    struct jpeg_compress_struct cinfo;
+    JpegErrorMgr err;
+    uint8_t *buf = NULL;
+    unsigned long buf_len = 0;
+    cinfo.err = jpeg_std_error(&err.pub);
+    err.pub.error_exit = jpeg_error_exit_jump;
+    err.pub.output_message = jpeg_output_message_ignore;
+    if (setjmp(err.jump)) {
+        jpeg_destroy_compress(&cinfo);
+        free(buf);
+        free(converted);
+        return false;
+    }
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, &buf, &buf_len);
+    cinfo.image_width = p->image_width;
+    cinfo.image_height = p->image_height;
+    cinfo.input_components = in_components;
+    cinfo.in_color_space = in_space;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, (int)quality_percent, TRUE);
+    jpeg_start_compress(&cinfo, TRUE);
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row = (JSAMPROW)(pixels + (size_t)cinfo.next_scanline * pitch);
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    free(converted);
+    *out_data = buf; // allocated by libjpeg with malloc
+    *out_len = buf_len;
+    return true;
+}
+
+#endif
+
 int32_t sceJpegEncEncode(uint8_t *mem, uint64_t handle, const OrbisJpegEncEncodeParam *param,
                          OrbisJpegEncOutputInfo *output_info) {
     if (!handle_of(mem, handle)) return ORBIS_JPEG_ENC_ERROR_INVALID_HANDLE;
@@ -182,45 +307,23 @@ int32_t sceJpegEncEncode(uint8_t *mem, uint64_t handle, const OrbisJpegEncEncode
     if (valid != 0) return valid;
     if (param->image_width == 0 || param->image_height == 0) return ORBIS_JPEG_ENC_ERROR_INVALID_PARAM;
 
-    uint8_t *converted = NULL;
-    CGImageRef img = create_source_image(param, gaddr(mem, param->image), &converted);
-    if (!img) {
-        free(converted);
+    const uint32_t ratio = param->compression_ratio == 0 ? 100 : param->compression_ratio;
+    uint8_t *jpeg = NULL;
+    size_t jpeg_len = 0;
+    if (!jpeg_compress(param, gaddr(mem, param->image), ratio > 100 ? 100 : ratio, &jpeg, &jpeg_len)) {
         return ORBIS_JPEG_ENC_ERROR_INVALID_PARAM;
     }
-    CFMutableDataRef out = CFDataCreateMutable(kCFAllocatorDefault, 0);
-    CGImageDestinationRef dest = out ? CGImageDestinationCreateWithData(out, CFSTR("public.jpeg"), 1, NULL) : NULL;
-    int32_t rc = ORBIS_JPEG_ENC_ERROR_INVALID_PARAM;
-    if (dest) {
-        const uint32_t ratio = param->compression_ratio == 0 ? 100 : param->compression_ratio;
-        const double quality = (ratio > 100 ? 100 : ratio) / 100.0;
-        CFNumberRef q = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &quality);
-        const void *keys[] = {kCGImageDestinationLossyCompressionQuality};
-        const void *vals[] = {q};
-        CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
-                                                   &kCFTypeDictionaryValueCallBacks);
-        CGImageDestinationAddImage(dest, img, props);
-        const bool ok = CGImageDestinationFinalize(dest);
-        CFRelease(props);
-        CFRelease(q);
-        CFRelease(dest);
-        if (ok) {
-            const CFIndex len = CFDataGetLength(out);
-            if ((uint64_t)len > param->jpeg_size) {
-                rc = ORBIS_JPEG_ENC_ERROR_INVALID_SIZE;
-            } else {
-                memcpy(gaddr(mem, param->jpeg), CFDataGetBytePtr(out), (size_t)len);
-                if (output_info) {
-                    output_info->size = (uint32_t)len;
-                    output_info->height = param->image_height;
-                }
-                rc = 0;
-            }
+    int32_t rc = 0;
+    if (jpeg_len > param->jpeg_size) {
+        rc = ORBIS_JPEG_ENC_ERROR_INVALID_SIZE;
+    } else {
+        memcpy(gaddr(mem, param->jpeg), jpeg, jpeg_len);
+        if (output_info) {
+            output_info->size = (uint32_t)jpeg_len;
+            output_info->height = param->image_height;
         }
     }
-    if (out) CFRelease(out);
-    CGImageRelease(img);
-    free(converted);
+    free(jpeg);
     return rc;
 }
 

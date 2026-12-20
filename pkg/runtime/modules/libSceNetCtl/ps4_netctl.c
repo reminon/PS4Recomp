@@ -14,12 +14,17 @@
 // reported one. The functions shadPS4 leaves as stubs are stubs here too (end of file).
 
 #include "ps4_netctl.h"
+#include "ps4_platform.h"
 #include "ps4_hle_stub.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#if defined(__APPLE__)
 #include <net/if_dl.h>
 #include <net/route.h>
+#else
+#include <linux/if_packet.h>
+#endif
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -64,7 +69,7 @@ static bool local_ip(struct in_addr *out) {
     if (fd < 0) return false;
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sin_len = sizeof(sa);
+    PS4_SET_SIN_LEN(&sa, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(80);
     sa.sin_addr.s_addr = inet_addr("1.1.1.1");
@@ -93,6 +98,7 @@ static bool interface_of(struct in_addr ip, struct in_addr *netmask, uint8_t mac
     if (found && mac) {
         found = false;
         for (struct ifaddrs *p = ifap; p; p = p->ifa_next) {
+#if defined(__APPLE__)
             if (p->ifa_addr && p->ifa_addr->sa_family == AF_LINK && strcmp(p->ifa_name, name) == 0) {
                 const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)p->ifa_addr;
                 if (sdl->sdl_alen == ORBIS_NET_ETHER_ADDR_LEN) {
@@ -101,12 +107,25 @@ static bool interface_of(struct in_addr ip, struct in_addr *netmask, uint8_t mac
                 }
                 break;
             }
+#else
+            // Android keeps the hardware address from apps: it shows up all zero or not at all, and
+            // the caller then falls back to its own address.
+            if (p->ifa_addr && p->ifa_addr->sa_family == AF_PACKET && strcmp(p->ifa_name, name) == 0) {
+                const struct sockaddr_ll *sll = (const struct sockaddr_ll *)(const void *)p->ifa_addr;
+                if (sll->sll_halen == ORBIS_NET_ETHER_ADDR_LEN) {
+                    memcpy(mac, sll->sll_addr, ORBIS_NET_ETHER_ADDR_LEN);
+                    found = true;
+                }
+                break;
+            }
+#endif
         }
     }
     freeifaddrs(ifap);
     return found;
 }
 
+#if defined(__APPLE__)
 // The IPv4 default gateway, asked from the routing socket (shadPS4 RetrieveDefaultGateway on
 // macOS: RTM_GET for 0.0.0.0/0, the RTA_GATEWAY address of the answer).
 static bool default_gateway(struct in_addr *out) {
@@ -121,7 +140,8 @@ static bool default_gateway(struct in_addr *out) {
     } m;
     memset(&m, 0, sizeof(m));
     struct sockaddr_in *dst = (struct sockaddr_in *)(void *)m.space;
-    dst[0].sin_len = dst[1].sin_len = sizeof(struct sockaddr_in);
+    PS4_SET_SIN_LEN(&dst[0], sizeof(struct sockaddr_in));
+    PS4_SET_SIN_LEN(&dst[1], sizeof(struct sockaddr_in));
     dst[0].sin_family = dst[1].sin_family = AF_INET; // destination and netmask 0.0.0.0
     static int seq;
     const int my_seq = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
@@ -159,6 +179,29 @@ static bool default_gateway(struct in_addr *out) {
     }
     return false;
 }
+#else
+// The IPv4 default gateway, from the kernel's route table: the row for 0.0.0.0/0 that is up and
+// has a gateway. Newer Android versions do not let an app read /proc/net/route; the gateway is then
+// unknown (false), and the app side has to supply it.
+static bool default_gateway(struct in_addr *out) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return false;
+    char line[256];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f)) {
+        unsigned dest, gateway, flags, mask;
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...; addresses in network order, read
+        // as a host-order number by the kernel's printf, which is what s_addr holds on little endian.
+        if (sscanf(line, "%*s %x %x %x %*d %*d %*d %x", &dest, &gateway, &flags, &mask) == 4 && dest == 0 &&
+            mask == 0 && (flags & 0x1u) && (flags & 0x2u)) { // RTF_UP, RTF_GATEWAY
+            out->s_addr = gateway;
+            found = true;
+        }
+    }
+    fclose(f);
+    return found;
+}
+#endif
 
 static void put_addr(char dst[ORBIS_NET_CTL_IPV4_ADDR_STR_LEN], struct in_addr a) {
     inet_ntop(AF_INET, &a, dst, ORBIS_NET_CTL_IPV4_ADDR_STR_LEN);

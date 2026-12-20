@@ -15,11 +15,11 @@
 // pipes, see EOF and finish. It only uses async-signal-safe calls, so crash handlers and a
 // SIGABRT handler call it first. PS4_SYNC_LOG=1 keeps direct writes.
 #include "ps4_log.h"
+#include "ps4_platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <pthread/qos.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -48,8 +48,8 @@ static void *log_drain_thread(void *arg) {
   LogStream *st = (LogStream *)arg;
   // Highest class: the thread is idle almost all the time, and a writer whose pipe fills up waits
   // for it, so it must not queue behind the job workers (user-initiated).
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-  pthread_setname_np("ps4-log");
+  ps4_thread_raise_priority();
+  ps4_thread_set_self_name("ps4-log");
   char *buf = malloc(LOG_CHUNK);
   int sink_ok = buf != NULL;
   for (;;) {
@@ -87,6 +87,20 @@ void ps4_log_drain_sync(double timeout_s) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     if ((t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) * 1e-9 > timeout_s) return;
     nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+}
+
+void ps4_log_redirect_to_fd(int fd) {
+  // The drain threads write to the original descriptors: those become the file.
+  for (int i = 0; i < g_nstreams; i++)
+    for (int j = 0; j < g_stream[i].nfds; j++) dup2(fd, g_stream[i].orig[j]);
+  // Direct writes again: the standard descriptors go back to the originals (the file), and the
+  // drain threads finish. Without pipes (PS4_SYNC_LOG, a terminal) they are pointed at it here.
+  if (g_nstreams) {
+    ps4_log_drain_sync(1.0);
+  } else {
+    dup2(fd, STDOUT_FILENO);
+    dup2(fd, STDERR_FILENO);
   }
 }
 

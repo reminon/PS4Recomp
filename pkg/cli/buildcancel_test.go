@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"ps4-recomp/pkg/target"
 )
 
 // fakeTool writes an executable shell script name into a new directory and returns the
@@ -103,7 +105,7 @@ func TestCompileParallelCancelStopsClang(t *testing.T) {
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() {
-		errc <- compileParallel(ctx, []string{src}, out, nil, filepath.Join(out, "ps4_app"), 1, "0", false, false, nil)
+		errc <- compileParallel(ctx, []string{src}, out, nil, filepath.Join(out, "ps4_app"), target.DarwinARM64, 1, "0", false, false, nil)
 	}()
 	pid := waitPid(t, pidfile)
 	cancel()

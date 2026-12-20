@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Shared H.264 / HEVC decode core on VideoToolbox (see ps4_h264_vt.h).
+// Shared H.264 / HEVC decode core (see ps4_h264_vt.h): VideoToolbox on macOS, FFmpeg (libavcodec)
+// on every other host. Parsing, POC computation, reordering and the picture queues are shared.
 #include "ps4_h264_vt.h"
 #include "ps4_vt_bitstream.h"
 
@@ -289,6 +290,16 @@ void h264_au_census(const uint8_t *au, size_t size, H264AuCensus *out) {
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+typedef CVImageBufferRef VtImage;
+#else
+#include <libavcodec/avcodec.h>
+#include <libavutil/error.h>
+#include <libavutil/mem.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+// A decoded picture: an AVFrame the core owns (deliver_locked takes it over).
+typedef AVFrame *VtImage;
+#endif
 
 // Per access unit, travels through VideoToolbox as the sourceFrameRefCon.
 typedef struct AuTag {
@@ -303,8 +314,9 @@ typedef struct AuTag {
     bool new_sequence; // H.264 IDR, HEVC IRAP with NoRaslOutputFlag: the POC sequence restarts
     uint32_t reorder_depth;
     // Lifetime: one reference for the decoder (dropped once the outcome of the access unit is
-    // known) and one for VideoToolbox's callback. Both fields are protected by q_lock.
+    // known) and, with VideoToolbox, one for its callback. Both fields are protected by q_lock.
     int refs;
+    uint64_t id; // FFmpeg: carried through the codec as the packet's opaque value
     bool delivered; // a picture (decoded or error) was queued for this access unit
     struct AuTag *next_pending;
 } AuTag;
@@ -313,9 +325,18 @@ struct H264VtDecoder {
     char tag[32];
     H264VtCodec codec;
     pthread_mutex_t dec_lock; // session, parameter sets, AVCC scratch
+#if defined(__APPLE__)
     VTDecompressionSessionRef session;
     CMVideoFormatDescriptionRef fmt;
     OSType session_pixfmt; // pixel format the session outputs
+#else
+    AVCodecContext *avctx; // NULL until the first picture
+    AVPacket *pkt;
+    AVFrame *frame;
+    uint8_t *padded; // the access unit with the padding libavcodec requires
+    size_t padded_cap;
+    uint64_t next_id;
+#endif
     uint8_t vps[512]; // HEVC only
     size_t vps_len;
     uint8_t sps[1024];
@@ -427,15 +448,34 @@ static void hold_locked(H264VtDecoder *d, H264VtFrame *f, uint32_t depth, bool n
 
 // Queues the picture of the tag's access unit: decoded (image) or an error picture (NULL).
 // q_lock held. Returns false if the tag already had its picture.
-static bool deliver_locked(H264VtDecoder *d, AuTag *t, CVImageBufferRef image) {
+static bool deliver_locked(H264VtDecoder *d, AuTag *t, VtImage image) {
+#if !defined(__APPLE__)
+    // The core owns the frame it is given: freed here unless it becomes a queued picture.
+    if (t->delivered) {
+        av_frame_free(&image);
+        return false;
+    }
+#else
     if (t->delivered) return false;
+#endif
     t->delivered = true;
     H264VtFrame *f = (H264VtFrame *)calloc(1, sizeof(*f));
-    if (!f) return true;
+    if (!f) {
+#if !defined(__APPLE__)
+        av_frame_free(&image);
+#endif
+        return true;
+    }
     if (image) {
+#if defined(__APPLE__)
         f->pixbuf = (void *)CVPixelBufferRetain(image);
         f->width = (uint32_t)CVPixelBufferGetWidth(image);
         f->height = (uint32_t)CVPixelBufferGetHeight(image);
+#else
+        f->pixbuf = image;
+        f->width = (uint32_t)image->width;
+        f->height = (uint32_t)image->height;
+#endif
     } else {
         f->error = true;
         if (t->codec == H264VT_CODEC_HEVC) hevc_sps_dims(&t->hevc, &f->width, &f->height);
@@ -457,6 +497,7 @@ static void tag_unref_locked(AuTag *t) {
     if (--t->refs == 0) free(t);
 }
 
+#if defined(__APPLE__)
 static void output_cb(void *refcon, void *frame_refcon, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image,
                       CMTime pts, CMTime duration) {
     (void)pts;
@@ -475,6 +516,8 @@ static void output_cb(void *refcon, void *frame_refcon, OSStatus status, VTDecod
         fprintf(stderr, "[%s] VideoToolbox decode error %d (flags 0x%x): error picture\n", d->tag, (int)status,
                 (unsigned)flags);
 }
+
+#endif
 
 // Settles the decoder's reference of every pending access unit. With fail_undelivered, an access
 // unit whose picture never came back (after FinishDelayedFrames) gets an error picture; otherwise
@@ -513,6 +556,7 @@ H264VtDecoder *h264vt_create_codec(const char *log_tag, H264VtCodec codec) {
     return d;
 }
 
+#if defined(__APPLE__)
 static void destroy_session(H264VtDecoder *d) {
     if (d->session) {
         VTDecompressionSessionFinishDelayedFrames(d->session);
@@ -526,12 +570,18 @@ static void destroy_session(H264VtDecoder *d) {
         d->fmt = NULL;
     }
 }
+#endif
 
 static void drop_queue(H264VtDecoder *d) {
     release_all(d);
     H264VtFrame *f;
     while ((f = h264vt_pop(d)) != NULL) h264vt_frame_free(f);
 }
+
+#if !defined(__APPLE__)
+static void receive_frames(H264VtDecoder *d);
+static void destroy_session(H264VtDecoder *d);
+#endif
 
 void h264vt_destroy(H264VtDecoder *d) {
     if (!d) return;
@@ -548,6 +598,7 @@ void h264vt_destroy(H264VtDecoder *d) {
 
 static const char *codec_name(const H264VtDecoder *d) { return d->codec == H264VT_CODEC_HEVC ? "HEVC" : "H.264"; }
 
+#if defined(__APPLE__)
 static bool create_session(H264VtDecoder *d) {
     CMVideoFormatDescriptionRef fmt = NULL;
     OSStatus st;
@@ -600,6 +651,7 @@ static bool create_session(H264VtDecoder *d) {
     fprintf(stderr, "[%s] VideoToolbox %s session %dx%d\n", d->tag, codec_name(d), dim.width, dim.height);
     return true;
 }
+#endif
 
 static bool append_nal(H264VtDecoder *d, size_t *len, const uint8_t *nal, size_t n) {
     if (*len + n + 4 > d->avcc_cap) {
@@ -907,7 +959,9 @@ static uint64_t emitted_count(H264VtDecoder *d) {
     return n;
 }
 
+#if defined(__APPLE__)
 static CMTime to_cmtime(int64_t t) { return t == H264VT_NO_TIME ? kCMTimeInvalid : CMTimeMake(t, 90000); }
+#endif
 
 // Queues an error picture for an access unit that cannot be decoded at all. dec_lock held.
 static void error_picture(H264VtDecoder *d, const AuTag *proto) {
@@ -923,6 +977,161 @@ static void error_picture(H264VtDecoder *d, const AuTag *proto) {
     d->errors++;
     pthread_mutex_unlock(&d->q_lock);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The decoder session: what differs per platform
+// ---------------------------------------------------------------------------------------------
+
+#if defined(__APPLE__)
+
+static bool session_ready(const H264VtDecoder *d) { return d->session != NULL; }
+
+// Emits the pictures the session still holds. dec_lock held.
+static void session_finish(H264VtDecoder *d) {
+    if (!d->session) return;
+    VTDecompressionSessionFinishDelayedFrames(d->session);
+    VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+}
+
+#else
+
+// libavcodec opens on the first picture and takes the parameter sets from the stream itself, so
+// the session is usable once an SPS and PPS (and an HEVC VPS) have been seen.
+static bool session_ready(const H264VtDecoder *d) {
+    return d->sps_len && d->pps_len && (d->codec != H264VT_CODEC_HEVC || d->vps_len);
+}
+
+static bool ensure_decoder(H264VtDecoder *d) {
+    if (d->avctx) return true;
+    const AVCodec *codec = avcodec_find_decoder(d->codec == H264VT_CODEC_HEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+    if (!codec) {
+        fprintf(stderr, "[%s] libavcodec has no %s decoder\n", d->tag, codec_name(d));
+        return false;
+    }
+    d->avctx = avcodec_alloc_context3(codec);
+    d->pkt = av_packet_alloc();
+    d->frame = av_frame_alloc();
+    if (d->avctx && d->pkt && d->frame) {
+        // Pictures come out in decode order as soon as they are decoded, as VideoToolbox's do
+        // (see ps4_h264_vt.h): the core puts them in display order by POC. The opaque value of
+        // every packet comes back on its picture.
+        d->avctx->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_COPY_OPAQUE;
+        d->avctx->thread_type = FF_THREAD_SLICE;
+        d->avctx->thread_count = 4;
+        const int err = avcodec_open2(d->avctx, codec, NULL);
+        if (err >= 0) {
+            fprintf(stderr, "[%s] FFmpeg %s decoder (%s)\n", d->tag, codec_name(d), codec->name);
+            return true;
+        }
+        char msg[AV_ERROR_MAX_STRING_SIZE];
+        fprintf(stderr, "[%s] opening the %s decoder failed: %s\n", d->tag, codec_name(d),
+                av_make_error_string(msg, sizeof(msg), err));
+    }
+    av_packet_free(&d->pkt);
+    av_frame_free(&d->frame);
+    avcodec_free_context(&d->avctx);
+    return false;
+}
+
+// Hands every picture the decoder has ready to the access unit it came from. dec_lock held.
+static void receive_frames(H264VtDecoder *d) {
+    if (!d->avctx) return;
+    while (avcodec_receive_frame(d->avctx, d->frame) >= 0) {
+        AVFrame *out = av_frame_alloc();
+        const uint64_t id = (uint64_t)(uintptr_t)d->frame->opaque;
+        if (out) av_frame_move_ref(out, d->frame);
+        else av_frame_unref(d->frame);
+        if (!out) continue;
+        pthread_mutex_lock(&d->q_lock);
+        AuTag *t = d->pending;
+        while (t && (t->id != id || t->delivered)) t = t->next_pending;
+        if (t) deliver_locked(d, t, out);
+        else av_frame_free(&out); // its access unit was already given up on
+        pthread_mutex_unlock(&d->q_lock);
+    }
+}
+
+// Drains the decoder, then readies it for the next stream. dec_lock held.
+static void session_finish(H264VtDecoder *d) {
+    if (!d->avctx) return;
+    avcodec_send_packet(d->avctx, NULL);
+    receive_frames(d);
+    avcodec_flush_buffers(d->avctx);
+}
+
+static void destroy_session(H264VtDecoder *d) {
+    session_finish(d);
+    av_packet_free(&d->pkt);
+    av_frame_free(&d->frame);
+    avcodec_free_context(&d->avctx);
+    free(d->padded);
+    d->padded = NULL;
+    d->padded_cap = 0;
+}
+
+// Decodes one access unit (Annex-B, the guest's own bytes: libavcodec reads the parameter sets
+// in-band). The picture is delivered by receive_frames(), now or, when the codec holds it back,
+// at a later call. dec_lock held.
+static int submit_access_unit(H264VtDecoder *d, const AuTag *proto, const uint8_t *au, size_t size) {
+    AuTag *t = (AuTag *)malloc(sizeof(*t));
+    if (!t) {
+        error_picture(d, proto);
+        return H264VT_ERR_NOMEM;
+    }
+    *t = *proto;
+    t->refs = 1; // the decoder's
+    t->delivered = false;
+    t->id = ++d->next_id;
+    pthread_mutex_lock(&d->q_lock);
+    t->next_pending = d->pending;
+    d->pending = t;
+    pthread_mutex_unlock(&d->q_lock);
+
+    int rc = 0;
+    bool failed = false;
+    if (!ensure_decoder(d)) {
+        rc = H264VT_ERR_SESSION;
+        failed = true;
+    } else if (d->padded_cap < size + AV_INPUT_BUFFER_PADDING_SIZE) {
+        uint8_t *grown = (uint8_t *)realloc(d->padded, size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (grown) {
+            d->padded = grown;
+            d->padded_cap = size + AV_INPUT_BUFFER_PADDING_SIZE;
+        } else {
+            rc = H264VT_ERR_NOMEM;
+            failed = true;
+        }
+    }
+    if (!failed) {
+        memcpy(d->padded, au, size);
+        memset(d->padded + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        av_packet_unref(d->pkt);
+        d->pkt->data = d->padded;
+        d->pkt->size = (int)size;
+        d->pkt->opaque = (void *)(uintptr_t)t->id;
+        const int err = avcodec_send_packet(d->avctx, d->pkt);
+        if (err < 0) {
+            static _Atomic int warned;
+            if (warned++ < 8) {
+                char msg[AV_ERROR_MAX_STRING_SIZE];
+                fprintf(stderr, "[%s] avcodec_send_packet: %s\n", d->tag, av_make_error_string(msg, sizeof(msg), err));
+            }
+            rc = H264VT_ERR_DECODE;
+            failed = true;
+        } else {
+            receive_frames(d);
+        }
+    }
+    if (failed) {
+        pthread_mutex_lock(&d->q_lock);
+        if (deliver_locked(d, t, NULL)) d->errors++;
+        pthread_mutex_unlock(&d->q_lock);
+    }
+    settle_pending(d, false);
+    return rc;
+}
+
+#endif
 
 int h264vt_decode(H264VtDecoder *d, const uint8_t *au, size_t size, int64_t pts, int64_t dts, uint64_t attached,
                   int *ready) {
@@ -958,15 +1167,17 @@ int h264vt_decode(H264VtDecoder *d, const uint8_t *au, size_t size, int64_t pts,
     }
     if (d->params_dirty && d->sps_len && d->pps_len && (d->codec != H264VT_CODEC_HEVC || d->vps_len)) {
         d->params_dirty = false;
+#if defined(__APPLE__)
         if (!create_session(d)) {
             // The new parameter sets are unusable; the old session must not decode their slices.
             rc = H264VT_ERR_SESSION;
             destroy_session(d);
             settle_pending(d, true);
         }
+#endif
     }
     if (!proto.au.slice) goto out; // parameter sets / SEI only: no picture
-    if (!d->session) {
+    if (!session_ready(d)) {
         // No SPS/PPS seen yet, or the session could not be created: every picture of the
         // stream is an error picture, so callers still get one picture per access unit.
         if (!d->warned_no_session) {
@@ -979,11 +1190,14 @@ int h264vt_decode(H264VtDecoder *d, const uint8_t *au, size_t size, int64_t pts,
     }
     // A new POC sequence: every earlier picture is shown before it.
     if (proto.new_sequence) {
-        VTDecompressionSessionFinishDelayedFrames(d->session);
-        VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+        session_finish(d);
         settle_pending(d, true);
         release_all(d);
     }
+#if !defined(__APPLE__)
+    rc = submit_access_unit(d, &proto, au, size);
+    goto out;
+#else
     AuTag *t = (AuTag *)malloc(sizeof(*t));
     if (!t) {
         rc = H264VT_ERR_NOMEM;
@@ -1029,6 +1243,7 @@ int h264vt_decode(H264VtDecoder *d, const uint8_t *au, size_t size, int64_t pts,
         d->pending = t;
     }
     pthread_mutex_unlock(&d->q_lock);
+#endif
 out:
     if (ready) *ready = (int)(emitted_count(d) - before);
     pthread_mutex_unlock(&d->dec_lock);
@@ -1038,10 +1253,7 @@ out:
 int h264vt_finish(H264VtDecoder *d) {
     pthread_mutex_lock(&d->dec_lock);
     const uint64_t before = emitted_count(d);
-    if (d->session) {
-        VTDecompressionSessionFinishDelayedFrames(d->session);
-        VTDecompressionSessionWaitForAsynchronousFrames(d->session);
-    }
+    session_finish(d);
     settle_pending(d, true);
     release_all(d);
     // The sequence ended: the next picture is not "last + 1" of it (early release restarts at
@@ -1129,10 +1341,16 @@ int h264vt_drop_errors(H264VtDecoder *d) {
 
 void h264vt_frame_free(H264VtFrame *f) {
     if (!f) return;
+#if defined(__APPLE__)
     if (f->pixbuf) CVPixelBufferRelease((CVPixelBufferRef)f->pixbuf);
+#else
+    AVFrame *frame = (AVFrame *)f->pixbuf;
+    av_frame_free(&frame);
+#endif
     free(f);
 }
 
+#if defined(__APPLE__)
 // One row of 10-bit samples (in the high bits of 16-bit words) rounded to 8 bits.
 static void row_10_to_8(uint8_t *dst, const uint8_t *src, uint32_t n) {
     const uint16_t *s = (const uint16_t *)(const void *)src;
@@ -1166,7 +1384,75 @@ void h264vt_copy_nv12(const H264VtFrame *f, uint8_t *dst) {
         copy_row(dst_c + (uint64_t)r * pitch, c + (size_t)(r < h / 2 ? r : h / 2 - 1) * cs, w, ten_bit);
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 }
+#endif
 
-#else
-#error "the H.264 decode core needs VideoToolbox (macOS)"
+#if !defined(__APPLE__)
+// One row of planar samples (8 bits, or 9..16 bits little endian) rounded to 8 bits.
+static void row_to_8(uint8_t *dst, const uint8_t *src, uint32_t n, int depth) {
+    if (depth <= 8) {
+        memcpy(dst, src, n);
+        return;
+    }
+    const uint16_t *s = (const uint16_t *)(const void *)src;
+    const int shift = depth - 8;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t v = ((uint32_t)s[i] + (1u << (shift - 1))) >> shift;
+        dst[i] = (uint8_t)(v > 255 ? 255 : v);
+    }
+}
+
+// The picture is little-endian planar 4:2:0 with 8 to 16 bits per sample.
+static bool is_planar_420(const AVPixFmtDescriptor *desc) {
+    if (!desc || desc->nb_components != 3) return false;
+    if ((desc->flags & (AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM)) ||
+        !(desc->flags & AV_PIX_FMT_FLAG_PLANAR)) {
+        return false;
+    }
+    return desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1 && desc->comp[0].depth >= 8 &&
+           desc->comp[0].depth <= 16 && desc->comp[0].depth == desc->comp[1].depth;
+}
+
+void h264vt_copy_nv12(const H264VtFrame *f, uint8_t *dst) {
+    const AVFrame *fr = (const AVFrame *)f->pixbuf;
+    if (!fr) return; // error picture: nothing decoded
+    const uint32_t w = f->width, h = f->height;
+    const uint32_t pitch = h264vt_pitch(w);
+    const uint32_t ah = h264vt_aligned_height(h);
+    uint8_t *dst_c = dst + (uint64_t)pitch * ah;
+    const uint32_t ch = (h + 1) / 2, cw = (w + 1) / 2;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)fr->format);
+    if (is_planar_420(desc)) {
+        const int depth = desc->comp[0].depth;
+        const size_t bps = depth > 8 ? 2 : 1;
+        for (uint32_t r = 0; r < h; r++) row_to_8(dst + (uint64_t)r * pitch, fr->data[0] + (size_t)r * fr->linesize[0], w, depth);
+        for (uint32_t r = 0; r < ch; r++) {
+            uint8_t u[8192], v[8192];
+            uint8_t *row = dst_c + (uint64_t)r * pitch;
+            for (uint32_t x0 = 0; x0 < cw; x0 += sizeof(u)) {
+                const uint32_t n = cw - x0 < sizeof(u) ? cw - x0 : (uint32_t)sizeof(u);
+                row_to_8(u, fr->data[1] + (size_t)r * fr->linesize[1] + x0 * bps, n, depth);
+                row_to_8(v, fr->data[2] + (size_t)r * fr->linesize[2] + x0 * bps, n, depth);
+                for (uint32_t i = 0; i < n; i++) {
+                    row[2 * (x0 + i)] = u[i];
+                    row[2 * (x0 + i) + 1] = v[i];
+                }
+            }
+        }
+    } else if (fr->format == AV_PIX_FMT_NV12) {
+        for (uint32_t r = 0; r < h; r++) memcpy(dst + (uint64_t)r * pitch, fr->data[0] + (size_t)r * fr->linesize[0], w);
+        for (uint32_t r = 0; r < ch; r++) memcpy(dst_c + (uint64_t)r * pitch, fr->data[1] + (size_t)r * fr->linesize[1], cw * 2);
+    } else {
+        // Other layouts (4:2:2, 4:4:4, gray, ...): libswscale converts to 8-bit NV12.
+        struct SwsContext *sws = sws_getContext((int)w, (int)h, (enum AVPixelFormat)fr->format, (int)w, (int)h,
+                                                AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
+        if (!sws) return;
+        uint8_t *planes[4] = {dst, dst_c, NULL, NULL};
+        const int strides[4] = {(int)pitch, (int)pitch, 0, 0};
+        sws_scale(sws, (const uint8_t *const *)fr->data, fr->linesize, 0, (int)h, planes, strides);
+        sws_freeContext(sws);
+    }
+    // Rows past the picture repeat its last row.
+    for (uint32_t r = h; r < ah; r++) memcpy(dst + (uint64_t)r * pitch, dst + (uint64_t)(h - 1) * pitch, w);
+    for (uint32_t r = ch; r < ah / 2; r++) memcpy(dst_c + (uint64_t)r * pitch, dst_c + (uint64_t)(ch - 1) * pitch, cw * 2);
+}
 #endif

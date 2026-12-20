@@ -2,7 +2,7 @@
 /*
  * PS4Recomp - native Metal rendering backend for the GNM command processor.
  *
- * ps4_gnm_metal.mm walks the PM4 streams (register file, fences, DMA, ...) and calls into this
+ * ps4_gnm_cp.cpp walks the PM4 streams (register file, fences, DMA, ...) and calls into this
  * module for every draw / dispatch. Here the GCN shaders are recompiled to MSL (gcn_recompiler),
  * pipelines are built from the Liverpool register file (ps4_gnm_resources), resources are bound
  * straight out of guest memory (UMA, no-copy MTLBuffers) and the work is encoded into Metal
@@ -14,7 +14,7 @@
  * SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * All functions must be called with the GNM processing lock held (ps4_gnm_metal.mm's
+ * All functions must be called with the GNM processing lock held (ps4_gnm_cp.cpp's
  * g_state.mutex), except where noted.
  */
 #ifndef PS4_GNM_DRAW_H
@@ -202,7 +202,7 @@ bool GpuDma(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, bool
 // has reached a present slot, or was dropped, in the order of the Present calls. Returns false
 // only without a renderer; the caller then presents on the CPU and `on_done` is not called.
 // Flip-label waits of the command processor (sceGnmInsertWaitFlipDone, counted by
-// ps4_gnm_metal.mm): graphics queue suspensions, waits given up, wake-ups of the wait thread by a
+// ps4_gnm_cp.cpp): graphics queue suspensions, waits given up, wake-ups of the wait thread by a
 // released label. Kept here so the per-300-presents perf line can print them.
 struct FlipWaitCounters {
     std::atomic<uint64_t> suspends{0}, timeouts{0}, wakes{0};

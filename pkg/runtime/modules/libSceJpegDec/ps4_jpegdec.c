@@ -2,18 +2,25 @@
 
 // libSceJpegDec, ported from shadPS4 (src/core/libraries/jpeg/jpegdec.cpp): the same parameter
 // checks, work memory size, handle layout, header parser and output conversion. shadPS4 decodes
-// with stb_image; this port uses the macOS ImageIO JPEG decoder. Differences:
+// with stb_image; this port uses the macOS ImageIO JPEG decoder, and libjpeg-turbo on every
+// other host. Differences:
 //  * Y8U8Y8V8 output (and format 9, which the parameter mask admits) fails with
 //    UNSUPPORT_DATA: shadPS4 accepts them but writes nothing.
 //  * Data without a JPEG SOI marker is a DECODE_ERROR (stb_image also decodes PNG, BMP...).
 
 #include "ps4_jpegdec.h"
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
-#include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
+#else
+#include <jpeglib.h>
+#include <setjmp.h>
+#endif
 
 static void *gaddr(uint8_t *mem, uint64_t addr) {
     return addr ? (void *)((uintptr_t)mem + addr) : NULL;
@@ -147,8 +154,18 @@ int32_t sceJpegDecParseHeader(uint8_t *mem, const OrbisJpegDecParseParam *param,
     return 0;
 }
 
+#if !defined(__APPLE__)
+typedef struct Ps4JpegImageData *Ps4JpegImage;
+#endif
+
+// The decoder backend: ImageIO on macOS, libjpeg-turbo elsewhere. An image is opened, asked its
+// size and channel count, rendered into a 4-byte-per-pixel buffer and closed.
+#if defined(__APPLE__)
+
+typedef CGImageRef Ps4JpegImage;
+
 // Decodes the first image of a JPEG stream; NULL when ImageIO cannot.
-static CGImageRef create_image(const uint8_t *data, uint32_t size) {
+static Ps4JpegImage jpeg_image_open(const uint8_t *data, uint32_t size) {
     CFDataRef cf = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, size, kCFAllocatorNull);
     if (!cf) return NULL;
     CGImageSourceRef src = CGImageSourceCreateWithData(cf, NULL);
@@ -162,7 +179,7 @@ static CGImageRef create_image(const uint8_t *data, uint32_t size) {
 // Draws img into an 8-bit, 4-byte-per-pixel buffer (R,G,B,X or B,G,R,X). Grayscale images go
 // through a gray context so that no color matching changes the values; RGB images are drawn
 // in their own color space for the same reason.
-static bool render_rgbx(CGImageRef img, uint8_t *dst, size_t width, size_t height, size_t pitch, bool bgra) {
+static bool jpeg_image_render_rgbx(Ps4JpegImage img, uint8_t *dst, size_t width, size_t height, size_t pitch, bool bgra) {
     CGColorSpaceRef img_cs = CGImageGetColorSpace(img);
     const CGColorSpaceModel model = img_cs ? CGColorSpaceGetModel(img_cs) : kCGColorSpaceModelUnknown;
     if (model == kCGColorSpaceModelMonochrome) {
@@ -204,6 +221,131 @@ static bool render_rgbx(CGImageRef img, uint8_t *dst, size_t width, size_t heigh
     return true;
 }
 
+static uint32_t jpeg_image_width(Ps4JpegImage img) { return (uint32_t)CGImageGetWidth(img); }
+static uint32_t jpeg_image_height(Ps4JpegImage img) { return (uint32_t)CGImageGetHeight(img); }
+static uint16_t jpeg_image_channels(Ps4JpegImage img) {
+    CGColorSpaceRef cs = CGImageGetColorSpace(img);
+    return cs && CGColorSpaceGetModel(cs) == kCGColorSpaceModelMonochrome ? 1 : 3;
+}
+static void jpeg_image_close(Ps4JpegImage img) { CGImageRelease(img); }
+
+#else
+
+// A decoded image: the pixels as R,G,B,X rows (a gray image repeats its value in R, G and B).
+struct Ps4JpegImageData {
+    uint32_t width, height;
+    uint16_t channels;
+    uint8_t *rgbx;
+};
+
+typedef struct JpegErrorMgr {
+    struct jpeg_error_mgr pub;
+    jmp_buf jump;
+} JpegErrorMgr;
+
+static void jpeg_error_exit_jump(j_common_ptr cinfo) {
+    longjmp(((JpegErrorMgr *)cinfo->err)->jump, 1);
+}
+
+static void jpeg_output_message_ignore(j_common_ptr cinfo) {
+    (void)cinfo;
+}
+
+// Decodes the first image of a JPEG stream; NULL when libjpeg cannot.
+static Ps4JpegImage jpeg_image_open(const uint8_t *data, uint32_t size) {
+    struct jpeg_decompress_struct cinfo;
+    JpegErrorMgr err;
+    Ps4JpegImage img = calloc(1, sizeof(*img));
+    if (!img) return NULL;
+    cinfo.err = jpeg_std_error(&err.pub);
+    err.pub.error_exit = jpeg_error_exit_jump;
+    err.pub.output_message = jpeg_output_message_ignore;
+    if (setjmp(err.jump)) {
+        jpeg_destroy_decompress(&cinfo);
+        free(img->rgbx);
+        free(img);
+        return NULL;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, size);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) longjmp(err.jump, 1);
+    const bool cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
+    if (cmyk) {
+        cinfo.out_color_space = JCS_CMYK;
+    } else {
+        // Gray, YCbCr and RGB all come out as R,G,B,X; a gray image has the value in every channel.
+        cinfo.out_color_space = JCS_EXT_RGBX;
+    }
+    img->width = cinfo.image_width;
+    img->height = cinfo.image_height;
+    img->channels = cinfo.num_components == 1 ? 1 : 3;
+    if (img->width == 0 || img->height == 0) longjmp(err.jump, 1);
+    img->rgbx = malloc((size_t)img->width * img->height * 4);
+    uint8_t *row_cmyk = cmyk ? malloc((size_t)img->width * 4) : NULL;
+    if (!img->rgbx || (cmyk && !row_cmyk)) {
+        free(row_cmyk);
+        longjmp(err.jump, 1);
+    }
+    jpeg_start_decompress(&cinfo);
+    while (cinfo.output_scanline < cinfo.output_height) {
+        uint8_t *row = img->rgbx + (size_t)cinfo.output_scanline * img->width * 4;
+        if (!cmyk) {
+            JSAMPROW rp = row;
+            jpeg_read_scanlines(&cinfo, &rp, 1);
+            continue;
+        }
+        JSAMPROW rp = row_cmyk;
+        jpeg_read_scanlines(&cinfo, &rp, 1);
+        for (uint32_t x = 0; x < img->width; x++) {
+            // Adobe files store CMYK inverted (255 = no ink); other files store plain ink amounts.
+            const uint32_t c = row_cmyk[x * 4 + 0], m = row_cmyk[x * 4 + 1], y = row_cmyk[x * 4 + 2],
+                           k = row_cmyk[x * 4 + 3];
+            const bool inverted = cinfo.saw_Adobe_marker;
+            row[x * 4 + 0] = (uint8_t)(inverted ? c * k / 255 : (255 - c) * (255 - k) / 255);
+            row[x * 4 + 1] = (uint8_t)(inverted ? m * k / 255 : (255 - m) * (255 - k) / 255);
+            row[x * 4 + 2] = (uint8_t)(inverted ? y * k / 255 : (255 - y) * (255 - k) / 255);
+            row[x * 4 + 3] = 0xFF;
+        }
+    }
+    free(row_cmyk);
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    return img;
+}
+
+static uint32_t jpeg_image_width(Ps4JpegImage img) { return img->width; }
+static uint32_t jpeg_image_height(Ps4JpegImage img) { return img->height; }
+static uint16_t jpeg_image_channels(Ps4JpegImage img) { return img->channels; }
+
+static void jpeg_image_close(Ps4JpegImage img) {
+    if (!img) return;
+    free(img->rgbx);
+    free(img);
+}
+
+// Copies the image into an 8-bit, 4-byte-per-pixel buffer (R,G,B,X or B,G,R,X).
+static bool jpeg_image_render_rgbx(Ps4JpegImage img, uint8_t *dst, size_t width, size_t height, size_t pitch,
+                                   bool bgra) {
+    if (width != img->width || height != img->height) return false;
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *src = img->rgbx + y * width * 4;
+        uint8_t *row = dst + y * pitch;
+        if (!bgra) {
+            memcpy(row, src, width * 4);
+            continue;
+        }
+        for (size_t x = 0; x < width; x++) {
+            row[x * 4 + 0] = src[x * 4 + 2];
+            row[x * 4 + 1] = src[x * 4 + 1];
+            row[x * 4 + 2] = src[x * 4 + 0];
+            row[x * 4 + 3] = src[x * 4 + 3];
+        }
+    }
+    return true;
+}
+
+#endif
+
 int32_t sceJpegDecDecode(uint8_t *mem, uint64_t handle, const OrbisJpegDecDecodeParam *param,
                          OrbisJpegDecImageInfo *image_info) {
     OrbisJpegDecHandleInternal *h = handle_of(mem, handle);
@@ -223,12 +365,11 @@ int32_t sceJpegDecDecode(uint8_t *mem, uint64_t handle, const OrbisJpegDecDecode
 
     const uint8_t *jpeg = gaddr(mem, param->jpeg_addr);
     if (param->jpeg_size < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return ORBIS_JPEG_DEC_ERROR_DECODE_ERROR;
-    CGImageRef img = create_image(jpeg, param->jpeg_size);
+    Ps4JpegImage img = jpeg_image_open(jpeg, param->jpeg_size);
     if (!img) return ORBIS_JPEG_DEC_ERROR_DECODE_ERROR;
-    const uint32_t w = (uint32_t)CGImageGetWidth(img);
-    const uint32_t hgt = (uint32_t)CGImageGetHeight(img);
-    CGColorSpaceRef img_cs = CGImageGetColorSpace(img);
-    const uint16_t channels = img_cs && CGColorSpaceGetModel(img_cs) == kCGColorSpaceModelMonochrome ? 1 : 3;
+    const uint32_t w = jpeg_image_width(img);
+    const uint32_t hgt = jpeg_image_height(img);
+    const uint16_t channels = jpeg_image_channels(img);
 
     int32_t rc = 0;
     if (w > h->max_width) rc = ORBIS_JPEG_DEC_ERROR_EXCEED_MAX_WIDTH;
@@ -245,7 +386,7 @@ int32_t sceJpegDecDecode(uint8_t *mem, uint64_t handle, const OrbisJpegDecDecode
         rc = ORBIS_JPEG_DEC_ERROR_INVALID_SIZE;
     }
     if (rc != 0) {
-        CGImageRelease(img);
+        jpeg_image_close(img);
         return rc;
     }
 
@@ -255,7 +396,7 @@ int32_t sceJpegDecDecode(uint8_t *mem, uint64_t handle, const OrbisJpegDecDecode
     const uint8_t alpha = param->alpha_value != 0 ? (uint8_t)param->alpha_value : 0xFF;
     if (ratio == 1 && bpp == 4) {
         // Full size 4-byte output: decode straight into the guest image.
-        if (!render_rgbx(img, dst, w, hgt, pitch, bgra)) rc = ORBIS_JPEG_DEC_ERROR_DECODE_ERROR;
+        if (!jpeg_image_render_rgbx(img, dst, w, hgt, pitch, bgra)) rc = ORBIS_JPEG_DEC_ERROR_DECODE_ERROR;
         if (rc == 0 && alpha != 0xFF) {
             for (uint32_t y = 0; y < out_h; y++) {
                 for (uint32_t x = 0; x < out_w; x++) dst[y * pitch + x * 4 + 3] = alpha;
@@ -264,7 +405,7 @@ int32_t sceJpegDecDecode(uint8_t *mem, uint64_t handle, const OrbisJpegDecDecode
     } else {
         // Downscaling and Y8 take every ratio-th pixel of the full image, as in shadPS4.
         uint8_t *rgb = malloc((size_t)w * hgt * 4);
-        if (!rgb || !render_rgbx(img, rgb, w, hgt, (size_t)w * 4, false)) {
+        if (!rgb || !jpeg_image_render_rgbx(img, rgb, w, hgt, (size_t)w * 4, false)) {
             rc = ORBIS_JPEG_DEC_ERROR_DECODE_ERROR;
         } else {
             for (uint32_t y = 0; y < out_h; y++) {
@@ -284,7 +425,7 @@ int32_t sceJpegDecDecode(uint8_t *mem, uint64_t handle, const OrbisJpegDecDecode
         }
         free(rgb);
     }
-    CGImageRelease(img);
+    jpeg_image_close(img);
     if (rc != 0) return rc;
 
     if (image_info) {

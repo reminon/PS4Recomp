@@ -1,5 +1,13 @@
 package emitter
 
+import (
+	"bytes"
+	"fmt"
+	"text/template"
+
+	"ps4-recomp/pkg/target"
+)
+
 // trampolineAsm is the ARM64 bridge between the host C runtime and recompiled guest code
 // (trampoline_arm64.s). The guest-state contract is documented at _recomp_enter_guest.
 const trampolineAsm = `// ARM64 assembly bridge between the host C runtime and recompiled guest code.
@@ -38,7 +46,7 @@ const trampolineAsm = `// ARM64 assembly bridge between the host C runtime and r
 // runs with the pinned registers holding the guest state; everywhere else ctx holds it (or the
 // live registers equal ctx).
 .macro GUEST_SECTION
-.section __TEXT,__recomp_guest,regular,pure_instructions
+{{guestSection}}
 .p2align 2
 .endm
 .macro HOST_SECTION
@@ -48,8 +56,8 @@ const trampolineAsm = `// ARM64 assembly bridge between the host C runtime and r
 
 // Points x30 at label \l (in another section than the caller).
 .macro RETURN_TO l
-    adrp x30, \l@PAGE
-    add  x30, x30, \l@PAGEOFF
+    adrp x30, {{pageHi "\\l"}}
+    add  x30, x30, {{pageLo "\\l"}}
 .endm
 
 // Loads the 16 guest GPRs from the GuestContext at \c.
@@ -126,9 +134,9 @@ const trampolineAsm = `// ARM64 assembly bridge between the host C runtime and r
 
 // void recomp_enter_guest(GuestContext *ctx, uint64_t target_fn)
 // x0 = ctx, x1 = target_fn
-.globl _recomp_enter_guest
+{{global "recomp_enter_guest"}}
 // Frame: [sp] x29, x30; [sp+16] x19-x28; [sp+96] d8-d15; [sp+160] ctx, host FPCR.
-_recomp_enter_guest:
+{{sym "recomp_enter_guest"}}:
     stp  x29, x30, [sp, #-176]!
     mov  x29, sp
     stp  x19, x20, [sp, #16]
@@ -201,8 +209,8 @@ Lenter_guest_tail:
 // backtraces from inside a shim reach the guest function that called it (x30).
 // The entry, up to the stores of the guest registers, is in the guest section.
 GUEST_SECTION
-.globl _recomp_call_shim
-_recomp_call_shim:
+{{global "recomp_call_shim"}}
+{{sym "recomp_call_shim"}}:
     stp  x29, x30, [sp, #-48]!
     mov  x29, sp
     add  x2, x27, #0x70
@@ -314,14 +322,14 @@ Lcall_shim_host:
 // (V)PCMPISTRI / (V)PCMPESTRI: C signature (ctx, src2, src1, imm8); results in ctx (rcx,
 // flags), which the lifter reads back.
 GUEST_SECTION
-.globl _recomp_vpcmpistri
-_recomp_vpcmpistri:
+{{global "recomp_vpcmpistri"}}
+{{sym "recomp_vpcmpistri"}}:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
     HELPER_SAVE_GPRS
     b    Lvpcmpistri_host
-.globl _recomp_vpcmpe_stri
-_recomp_vpcmpe_stri:
+{{global "recomp_vpcmpe_stri"}}
+{{sym "recomp_vpcmpe_stri"}}:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
     HELPER_SAVE_GPRS
@@ -330,14 +338,14 @@ _recomp_vpcmpe_stri:
 HOST_SECTION
 Lvpcmpistri_host:
     SAVE_Q0_31
-    bl   _recomp_vpcmpistri_impl
+    bl   {{sym "recomp_vpcmpistri_impl"}}
     LOAD_Q0_31
     HELPER_LOAD_R8_R15
     ldp  x29, x30, [sp], #16
     ret
 Lvpcmpe_stri_host:
     SAVE_Q0_31
-    bl   _recomp_vpcmpe_stri_impl
+    bl   {{sym "recomp_vpcmpe_stri_impl"}}
     LOAD_Q0_31
     HELPER_LOAD_R8_R15
     ldp  x29, x30, [sp], #16
@@ -351,8 +359,8 @@ Lvpcmpe_stri_host:
 // the C library call in SAVE_Q0_31/LOAD_Q0_31, because the guest keeps xmm0-15 and the ymm upper
 // halves in v0-v31 and the counting half uses the general register set only.
 GUEST_SECTION
-.globl _recomp_spin_pause
-_recomp_spin_pause:
+{{global "recomp_spin_pause"}}
+{{sym "recomp_spin_pause"}}:
     stp  x29, x30, [sp, #-96]!
     mov  x29, sp
     mrs  x16, nzcv
@@ -367,10 +375,10 @@ HOST_SECTION
 Lspin_pause_host:
     add  x0, x27, #0x70      // the running context, from the TCB slot
     ldr  x0, [x28, x0]
-    bl   _recomp_spin_pause_impl
+    bl   {{sym "recomp_spin_pause_impl"}}
     cbz  w0, Lspin_pause_done
     SAVE_Q0_31
-    bl   _recomp_spin_pause_sleep
+    bl   {{sym "recomp_spin_pause_sleep"}}
     LOAD_Q0_31
 Lspin_pause_done:
     ldp  x8,  x9,  [sp, #24]
@@ -386,8 +394,8 @@ Lspin_pause_done:
 // recomp_vaeskeygenassist_impl(xmm_reg_t s, uint8_t rcon) takes s in x0:x1 and rcon in w2
 // and returns in x0:x1 (AAPCS64, a 16-byte non-HFA union).
 GUEST_SECTION
-.globl _recomp_vaeskeygenassist
-_recomp_vaeskeygenassist:
+{{global "recomp_vaeskeygenassist"}}
+{{sym "recomp_vaeskeygenassist"}}:
     stp  x29, x30, [sp, #-32]!
     mov  x29, sp
     mrs  x16, nzcv
@@ -401,7 +409,7 @@ Lvaeskeygenassist_host:
     and  w2, w0, #0xff
     fmov x0, d0
     mov  x1, v0.d[1]
-    bl   _recomp_vaeskeygenassist_impl
+    bl   {{sym "recomp_vaeskeygenassist_impl"}}
     LOAD_Q0_31
     fmov d0, x0
     mov  v0.d[1], x1
@@ -415,8 +423,8 @@ Lvaeskeygenassist_host:
 // NZCV is kept. x87 arithmetic does not follow MXCSR: the C code runs with FPCR = 0 (round to
 // nearest, no flush to zero), and the guest FPCR is restored afterwards.
 GUEST_SECTION
-.globl _recomp_x87_fcos
-_recomp_x87_fcos:
+{{global "recomp_x87_fcos"}}
+{{sym "recomp_x87_fcos"}}:
     stp  x29, x30, [sp, #-32]!
     mov  x29, sp
     mrs  x17, nzcv
@@ -431,7 +439,7 @@ Lx87_fcos_host:
     str  x17, [sp, #512 + 24]
     msr  fpcr, xzr
     mov  x0, x16
-    bl   _recomp_x87_fcos_impl
+    bl   {{sym "recomp_x87_fcos_impl"}}
     ldr  x17, [sp, #512 + 24]
     msr  fpcr, x17
     LOAD_Q0_31
@@ -454,7 +462,7 @@ Lx87_fcos_host:
 98:
     ldr  x1, [sp, #16]
     mov  x0, x2
-    bl   _recomp_dispatch_external
+    bl   {{sym "recomp_dispatch_external"}}
     ldr  x0, [sp, #24]
     cbz  x0, 97f
     LOAD_GPRS x0
@@ -468,8 +476,8 @@ Lx87_fcos_host:
 // Dispatch table lookup (recomp_context.h) of the guest RIP in x0; branches to the recompiled
 // function, or falls through to 99 when the target is unknown.
 .macro DISPATCH_LOOKUP
-    adrp x16, _g_dispatch_l1@PAGE
-    add  x16, x16, _g_dispatch_l1@PAGEOFF
+    adrp x16, {{pageHi (sym "g_dispatch_l1")}}
+    add  x16, x16, {{pageLo (sym "g_dispatch_l1")}}
     lsr  x17, x0, #32
     and  x17, x17, #0xffff
     ldr  x16, [x16, x17, lsl #3]
@@ -496,22 +504,22 @@ Lx87_fcos_host:
 GUEST_SECTION
 
 // _recomp_indirect_call: calls a guest function via dispatch. x0 = guest target RIP.
-.globl _recomp_indirect_call
-_recomp_indirect_call:
+{{global "recomp_indirect_call"}}
+{{sym "recomp_indirect_call"}}:
     DISPATCH_LOOKUP
 99:
     DISPATCH_EXTERNAL
 
 // _recomp_indirect_jump: jumps to a guest function via dispatch. x0 = guest target RIP.
-.globl _recomp_indirect_jump
-_recomp_indirect_jump:
+{{global "recomp_indirect_jump"}}
+{{sym "recomp_indirect_jump"}}:
     DISPATCH_LOOKUP
 99:
     DISPATCH_EXTERNAL
 
 // Non-local control transfer: setjmp / longjmp
-.globl _recomp_guest_setjmp
-_recomp_guest_setjmp:
+{{global "recomp_guest_setjmp"}}
+{{sym "recomp_guest_setjmp"}}:
     ldr  x17, [x28, x26]
     add  x26, x26, #8
 
@@ -557,7 +565,7 @@ _recomp_guest_setjmp:
     add  x2, x27, #0x70
     ldr  x0, [x28, x2]         // ctx
     add  x1, sp, #16           // &rec
-    bl   _recomp_save_jmp_record
+    bl   {{sym "recomp_save_jmp_record"}}
 
     // Restore guest registers x8..x15
     ldp  x8,  x9,  [sp, #112]
@@ -569,8 +577,8 @@ _recomp_guest_setjmp:
     mov  x19, #0               // guest RAX = 0
     ret
 
-.globl _recomp_guest_do_longjmp
-_recomp_guest_do_longjmp:
+{{global "recomp_guest_do_longjmp"}}
+{{sym "recomp_guest_do_longjmp"}}:
     ldr  x26, [x1, #32]        // guest_rsp
     ldr  x25, [x1, #40]        // guest_rbp
     ldr  x20, [x1, #48]        // guest_rbx
@@ -609,8 +617,8 @@ _recomp_guest_do_longjmp:
 // (an exception landing pad); execution continues there with that frame, the frames below it
 // discarded. It reports and aborts when there is none.
 GUEST_SECTION
-.globl _recomp_ret_mismatch
-_recomp_ret_mismatch:
+{{global "recomp_ret_mismatch"}}
+{{sym "recomp_ret_mismatch"}}:
     ldr  x0, [x28, x26]          // the guest return address
     add  x26, x26, #8
     add  x26, x26, x16           // RSP after the RET
@@ -640,7 +648,7 @@ Lret_nonlocal_host:
     mov  x0, x16                 // ctx (its rsp: the RSP after the RET)
     add  x1, sp, #576            // the host frame the RET left sp at
     mov  x2, x29
-    bl   _recomp_resolve_nonlocal_ret
+    bl   {{sym "recomp_resolve_nonlocal_ret"}}
     mov  x16, x0                 // recompiled code of the resume point
     mov  x17, x1                 // host frame of the activation that owns it
     ldp  x10, x11, [sp, #16]
@@ -655,6 +663,34 @@ Lret_nonlocal_host:
 // _recomp_split_lock: the lock word of guest LOCK operations whose operand crosses a 16-byte
 // boundary, which no ARMv8 atomic can update (the lifter's splitGuard): 0 free, 1 held. It has
 // a cache line of its own.
-.globl _recomp_split_lock
-.zerofill __DATA,__bss,_recomp_split_lock,64,6
+{{global "recomp_split_lock"}}
+{{zerofill "recomp_split_lock" 64 6}}
 `
+
+// renderTrampoline returns trampolineAsm spelled for target t. The source is a text/template
+// whose actions are the only places the dialects differ:
+//
+//	{{sym "x"}}         the assembly symbol of the C identifier x
+//	{{global "x"}}      the directives that export the C identifier x
+//	{{pageHi S}}        the ADRP operand for the assembly symbol (or macro argument) S
+//	{{pageLo S}}        the matching low-half ADD operand
+//	{{guestSection}}    the directive that starts the guest text section
+//	{{zerofill "x" n a}} n zeroed bytes named x, aligned to 1<<a bytes
+func renderTrampoline(t target.Target) ([]byte, error) {
+	tpl, err := template.New("trampoline").Option("missingkey=error").Funcs(template.FuncMap{
+		"sym":          t.Sym,
+		"global":       func(name string) string { return t.Global(t.Sym(name)) },
+		"pageHi":       t.PageHi,
+		"pageLo":       t.PageLo,
+		"guestSection": t.GuestTextSection,
+		"zerofill":     func(name string, size, align int) string { return t.ZeroFill(t.Sym(name), size, align) },
+	}).Parse(trampolineAsm)
+	if err != nil {
+		return nil, fmt.Errorf("trampoline template: %w", err)
+	}
+	var b bytes.Buffer
+	if err := tpl.Execute(&b, nil); err != nil {
+		return nil, fmt.Errorf("trampoline template for %s: %w", t, err)
+	}
+	return b.Bytes(), nil
+}

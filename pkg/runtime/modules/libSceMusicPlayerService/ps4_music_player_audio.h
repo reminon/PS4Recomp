@@ -5,7 +5,8 @@
 
 // Host side of libSceMusicPlayerService: decoding a music file and the output stream it plays
 // through. shadPS4 decodes with dr_flac, minimp3 and FFmpeg and plays through an SDL audio
-// stream; here AudioToolbox does both (ExtAudioFile, a default-output AudioUnit).
+// stream; here AudioToolbox does both on macOS (ExtAudioFile, a default-output AudioUnit), and
+// FFmpeg decodes and AAudio plays on every other host.
 
 #include <stdbool.h>
 #include <stddef.h>

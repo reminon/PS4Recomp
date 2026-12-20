@@ -8,6 +8,7 @@
 // sorted vectors here (IdMap), so iteration keeps their key order.
 
 #include "ps4_np_web_api2.h"
+#include "ps4_platform.h"
 #include "ps4_hle_stub.h"
 #include "ps4_http.h"
 #include "ps4_kernel_time.h"
