@@ -114,6 +114,7 @@ struct Tex {
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t levels = 1, layers = 1;
     uint64_t hash = 0;
+    uint64_t hash_frame = 0; // the presented-frame count at which the guest bytes were last hashed
     uint64_t last_use = 0;
     uint64_t bytes = 0;
     std::map<uint64_t, VkImageView> views;
@@ -159,6 +160,7 @@ struct DrawState {
     uint64_t draws = 0, drawn = 0, tex_uploads = 0, passes = 0;
     uint64_t skipped[kSkipCount] = {};
     uint64_t tick = 0;
+    uint64_t presented = 1; // presented frames, plus one
     std::map<uint64_t, uint64_t> target_draws;
     uint64_t resolves = 0;
     std::atomic<bool> any_logged{false};
@@ -168,13 +170,28 @@ DrawState D;
 // ---- Helpers --------------------------------------------------------------------------------------
 
 // Time spent inside the draw path, split by part; printed with the draw stats.
-enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfParts };
+enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfHead, kProfPre, kProfIndex, kProfVertex, kProfPass, kProfRecord, kProfParts };
 const char* const kProfName[kProfParts] = {"whole draw call", "texture change hash", "guest buffer copy", "flat buffer build",
-                                           "shader lookup", "descriptor binding (all of it)", "pipeline lookup", "texture view lookup"};
+                                           "shader lookup", "descriptor binding (all of it)", "pipeline lookup", "texture view lookup",
+                                           "start of draw (state decode, targets)", "stage setup before indices", "index buffers",
+                                           "vertex buffers", "render pass begin", "rest (state and draw commands)"};
 struct Prof {
     uint64_t ns[kProfParts] = {}, calls[kProfParts] = {}, bytes[kProfParts] = {};
 };
 Prof g_prof;
+// Splits the rest of a draw call into parts: to() charges the time since the last mark to a part, skip() drops it,
+// and what is left at the end goes to "rest".
+struct Lap {
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    void add(ProfPart p) {
+        const auto n = std::chrono::steady_clock::now();
+        g_prof.ns[p] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(n - t).count();
+        ++g_prof.calls[p];
+        t = n;
+    }
+    void skip() { t = std::chrono::steady_clock::now(); }
+    ~Lap() { add(kProfRecord); }
+};
 struct ProfScope {
     ProfPart p;
     uint64_t b;
@@ -736,8 +753,11 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
     key = FnvT((uint32_t)img.type, key);
     key = FnvT((uint32_t)img.tile_mode, key);
     key = FnvT(img.pitch, key);
-    const uint64_t hash = SampleHash(img.address, lay.total_size);
     auto& slot = D.texes[key];
+    // A texture's guest bytes are checked for changes once per presented frame, not at every draw that samples it:
+    // the game does not rewrite a texture between two draws of one frame.
+    const uint64_t hash = slot && slot->hash_frame == D.presented ? slot->hash : SampleHash(img.address, lay.total_size);
+    if (slot) slot->hash_frame = D.presented;
     if (slot && slot->hash != hash) {
         // contents changed: a new image; the old one stays for the work already recorded
         Tex* old = slot.release();
@@ -754,6 +774,7 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
         t->levels = levels;
         t->layers = layers;
         t->hash = hash;
+        t->hash_frame = D.presented;
         t->bytes = lay.total_size;
         const VkExtent3D ext{img.width, img.height, d3 ? img.depth : 1};
         const uint32_t arr = d3 ? 1 : layers;
@@ -1349,6 +1370,7 @@ void OnBeforeSubmit(VkCommandBuffer cmd) {
 
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     ProfScope prof_draw(kProfDraw);
+    Lap lap;
     if (!SetupDraw(ctx)) return true;
     if (args.indirect_addr != 0) return false;
     D.draws++;
@@ -1486,6 +1508,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     uint32_t vs_ud[16], ps_ud[16];
     gcn_stage_from_regs(regs, 0x10000, GCN_HW_VS, &vs_addr, vs_ud);
     gcn_stage_from_regs(regs, 0x10000, GCN_HW_PS, &ps_addr, ps_ud);
+    lap.add(kProfHead);
     Shader* vs;
     {
         ProfScope prof(kProfShader);
@@ -1522,6 +1545,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     // ---- indices and vertex range
     const bool indexed = args.indexed;
     const uint32_t isz = args.index_type == 1 ? 4 : 2;
+    lap.add(kProfPre);
     std::vector<uint32_t> src;
     uint32_t max_index = args.count ? args.count - 1 : 0;
     Slice ibuf;
@@ -1582,6 +1606,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         return true;
     }
 
+    lap.add(kProfIndex);
     // ---- vertex input
     const uint32_t voff = vs->info.vertex_offset_sgpr >= 0 && vs->info.vertex_offset_sgpr < 16 ? vs_ud[vs->info.vertex_offset_sgpr] : 0;
     const uint32_t ioff = vs->info.instance_offset_sgpr >= 0 && vs->info.instance_offset_sgpr < 16 ? vs_ud[vs->info.instance_offset_sgpr] : 0;
@@ -1619,6 +1644,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         pd.attrs.push_back({a.location, i, vfmt, bd.stride, inst});
     }
 
+    lap.add(kProfVertex);
     // ---- resources of the stages
     StageOut vso, pso;
     {
@@ -1626,6 +1652,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         if (!BindStage(vs, vs_ud, regs, &vso)) return true;
         if (ps && !BindStage(ps, ps_ud, regs, &pso)) return true;
     }
+    lap.skip();
     if (vso.samples_target || pso.samples_target) {
         if (D.written_since_barrier) {
             EndPass(cmd);
@@ -1654,6 +1681,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         return true;
     }
 
+    lap.skip();
     // ---- render pass
     std::string pkey;
     for (uint32_t i = 0; i < 8; ++i) Put(pkey, colors[i]);
@@ -1693,6 +1721,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         D.pass_key = pkey;
         D.passes++;
     }
+    lap.add(kProfPass);
 
     // ---- state and draw
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -1773,6 +1802,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     (void)pitch;
     (void)tiling_mode;
     if (!D.ok) return false;
+    ++D.presented;
     Target* t = FindColorTarget(addr);
     static int logged;
     if (logged++ < 6) {
