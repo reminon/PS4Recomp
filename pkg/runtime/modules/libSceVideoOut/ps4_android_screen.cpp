@@ -545,7 +545,7 @@ bool PresentLocked(const void* pixels, size_t pitch, uint32_t w, uint32_t h) {
     // VK_SUBOPTIMAL_KHR is a success: the frame is shown (the system rotates it when the panel is
     // mounted rotated, see CreateSwapchain). Destroying the swapchain here would drop the frame that was
     // just queued, and every present would be suboptimal again on the new one.
-    return Ok(r, "vkQueuePresentKHR");
+    return r == VK_SUBOPTIMAL_KHR || Ok(r, "vkQueuePresentKHR");
 }
 
 } // namespace

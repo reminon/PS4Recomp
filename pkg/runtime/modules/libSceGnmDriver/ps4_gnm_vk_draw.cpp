@@ -1655,6 +1655,20 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
         ps4gnm::ConvertRow(rf, g_readback.map + (size_t)y * t->w * bpe, row, w);
         if (!srgb) ps4gnm::EncodeLinearVideoOut(pixel_format, row, w);
     }
+    {
+        static uint64_t n;
+        if (n++ < 4 || n % 240 == 0) {
+            uint64_t nz = 0;
+            uint8_t mx = 0;
+            for (size_t i = 0; i < bgra.size(); i += 4) {
+                const uint8_t m = std::max({bgra[i], bgra[i + 1], bgra[i + 2]});
+                nz += m != 0;
+                mx = std::max(mx, m);
+            }
+            DLOG("present #%llu: %llu of %u pixels not black (brightest channel %u), target format %d, %llu draws drawn so far\n",
+                 (unsigned long long)n, (unsigned long long)nz, w * h, (unsigned)mx, (int)t->fmt, (unsigned long long)D.drawn);
+        }
+    }
     ps4_metal_screen_present_frame(bgra.data(), (size_t)w * 4, (int)w, (int)h);
     if (on_done) on_done();
     static uint64_t frames;
