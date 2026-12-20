@@ -1132,6 +1132,10 @@ static int g_at9_fds;
 static pthread_mutex_t g_at9_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void at9_trace_note(const char *what, int fd, size_t want, long long offset, long long got) {
+  if (want >= (1u << 20) || (got >= 0 && (size_t)got >= (1u << 20))) { // every large read, whatever the file
+    printf("[ps4-vfs] large %s fd=%d want=%zu offset=%lld -> %lld\n", what, fd, want, offset, got);
+    fflush(stdout);
+  }
   char tname[32] = "?";
   pthread_getname_np(pthread_self(), tname, sizeof(tname));
   pthread_mutex_lock(&g_at9_mutex);

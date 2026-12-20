@@ -1077,6 +1077,40 @@ static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
                 format.configData, (unsigned)s.decoder);
 }
 
+// One line per large PCM16 block: its first bytes and the level of three windows (start, middle,
+// end). Real music has a peak well below full scale and a mean far below the peak; noise from a
+// wrongly filled buffer has a mean near a third of full scale and many clipped samples.
+static void LogLargePcmBlock(GuestContext* ctx, uint64_t voice, const QueuedBlock& q) {
+    if (q.block.dataSize < (1u << 20)) return;
+    const uint8_t* d = (const uint8_t*)GuestRange(ctx, q.data + q.block.dataOffset, q.block.dataSize);
+    if (!d) {
+        fprintf(stderr, "[ngs2] voice 0x%llx large block at 0x%llx is not in guest memory\n",
+                (unsigned long long)voice, (unsigned long long)(q.data + q.block.dataOffset));
+        return;
+    }
+    char head[16 * 3 + 1] = {0};
+    for (int i = 0; i < 16; ++i) snprintf(head + i * 3, 4, "%02x ", d[i]);
+    fprintf(stderr, "[ngs2] voice 0x%llx large block (%u bytes) starts: %s\n", (unsigned long long)voice,
+            q.block.dataSize, head);
+    const uint32_t frames = q.block.dataSize / 2;
+    const uint32_t window = 32768;
+    for (int w = 0; w < 3; ++w) {
+        const uint32_t first = w == 0 ? 0 : w == 1 ? (frames - window) / 2 : frames - window;
+        int peak = 0;
+        uint64_t sum = 0, clipped = 0;
+        for (uint32_t i = 0; i < window; ++i) {
+            int16_t x;
+            memcpy(&x, d + (size_t)(first + i) * 2, 2);
+            const int a = x < 0 ? -(int)x : (int)x;
+            if (a > peak) peak = a;
+            sum += (uint64_t)a;
+            if (a >= 32000) ++clipped;
+        }
+        fprintf(stderr, "[ngs2]   window %d (sample %u): peak %d, mean %llu, %llu of %u samples near full scale\n", w,
+                first, peak, (unsigned long long)(sum / window), (unsigned long long)clipped, window);
+    }
+}
+
 static void QueueBlocks(GuestContext* ctx, Voice& v, const OrbisNgs2SamplerVoiceWaveformBlocksParam& p) {
     Sampler& s = v.sampler;
     if (!(p.flags & ORBIS_NGS2_WAVEFORM_BLOCKS_FLAG_QUEUE) && p.numBlocks == 0) {
@@ -1095,6 +1129,7 @@ static void QueueBlocks(GuestContext* ctx, Voice& v, const OrbisNgs2SamplerVoice
         QueuedBlock& q = s.queue[(s.head + s.count++) % MaxQueuedBlocks];
         q.data = p.data;
         memcpy(&q.block, &blocks[added], sizeof(q.block));
+        if (s.decoder == Decoder::Pcm16) LogLargePcmBlock(ctx, v.handle, q);
         if (SamplerTraceEnabled())
             fprintf(stderr, "[ngs2-trace] voice 0x%llx block: size=%u samples=%u skip=%u repeats=%u\n",
                     (unsigned long long)v.handle, q.block.dataSize, q.block.numSamples, q.block.numSkipSamples,
