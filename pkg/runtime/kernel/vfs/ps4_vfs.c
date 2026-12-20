@@ -1132,13 +1132,15 @@ static int g_at9_fds;
 static pthread_mutex_t g_at9_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void at9_trace_note(const char *what, int fd, size_t want, long long offset, long long got) {
+  char tname[32] = "?";
+  pthread_getname_np(pthread_self(), tname, sizeof(tname));
   pthread_mutex_lock(&g_at9_mutex);
   for (int i = 0; i < g_at9_fds; i++) {
     if (g_at9_fd[i] != fd) continue;
     const unsigned long long n = ++g_at9_reads[i];
     if (got > 0) g_at9_bytes[i] += (unsigned long long)got;
     if (n <= 3 || n % 256 == 0) {
-      printf("[ps4-at9] %s #%llu fd=%d want=%zu offset=%lld -> %lld (%llu bytes so far)\n", what, n, fd, want, offset, got, g_at9_bytes[i]);
+      printf("[ps4-at9] [%s] %s #%llu fd=%d want=%zu offset=%lld -> %lld (%llu bytes so far)\n", tname, what, n, fd, want, offset, got, g_at9_bytes[i]);
       fflush(stdout);
     }
     break;
@@ -1158,6 +1160,11 @@ int ps4_vfs_open(const char *guest_path, int host_flags, mode_t mode) {
       --g_at9_fds;
       break;
     }
+  }
+  if (fd >= 0 && guest_path && strstr(guest_path, ".at9")) {
+    char tname[32] = "?";
+    pthread_getname_np(pthread_self(), tname, sizeof(tname));
+    printf("[ps4-at9] [%s] opened %s\n", tname, guest_path);
   }
   if (fd >= 0 && guest_path && strstr(guest_path, ".at9") && g_at9_fds < 16) {
     g_at9_fd[g_at9_fds] = fd;

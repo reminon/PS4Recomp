@@ -1027,8 +1027,10 @@ static bool ReserveAtrac9(Voice& v, uint32_t channel_works) {
 }
 
 static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
-    NGS2_WARN(200, "voice 0x%llx setup: waveform type 0x%x, %u channels, %u Hz, config 0x%08x\n", (unsigned long long)v.handle,
-              format.waveformType, format.numChannels, format.sampleRate, format.configData);
+    char tname[32] = "?";
+    pthread_getname_np(pthread_self(), tname, sizeof(tname));
+    NGS2_WARN(200, "voice 0x%llx setup [%s]: waveform type 0x%x, %u channels, %u Hz, config 0x%08x\n", (unsigned long long)v.handle,
+              tname, format.waveformType, format.numChannels, format.sampleRate, format.configData);
     EndVoice(v);
     Sampler& s = v.sampler;
     const bool custom_sampler = v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER;
@@ -2558,8 +2560,10 @@ static void ApplyEvent(Voice& v, uint32_t event) {
         if (v.rack->kind == RackKind::Sampler) {
             const Sampler& sm = v.sampler;
             const QueuedBlock* q0 = sm.count ? &sm.queue[sm.head % MaxQueuedBlocks] : nullptr;
-            NGS2_WARN(120, "voice 0x%llx play: decoder=%u channels=%u queued=%u first block %u bytes, %u samples, %u repeats; pitch %.3f\n",
-                      (unsigned long long)v.handle, (unsigned)sm.decoder, v.channels, sm.count, q0 ? q0->block.dataSize : 0,
+            char tname[32] = "?";
+            pthread_getname_np(pthread_self(), tname, sizeof(tname));
+            NGS2_WARN(120, "voice 0x%llx play [%s]: decoder=%u channels=%u queued=%u first block %u bytes, %u samples, %u repeats; pitch %.3f\n",
+                      (unsigned long long)v.handle, tname, (unsigned)sm.decoder, v.channels, sm.count, q0 ? q0->block.dataSize : 0,
                       q0 ? q0->block.numSamples : 0, q0 ? q0->block.numRepeats : 0, (double)sm.pitch);
         }
         v.state = StateInUse | StatePlaying;
