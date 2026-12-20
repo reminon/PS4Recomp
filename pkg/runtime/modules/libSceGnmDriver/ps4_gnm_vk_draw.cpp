@@ -157,6 +157,7 @@ struct DrawState {
     uint64_t draws = 0, drawn = 0, tex_uploads = 0, passes = 0;
     uint64_t skipped[kSkipCount] = {};
     uint64_t tick = 0;
+    std::map<uint64_t, uint64_t> target_draws;
     std::atomic<bool> any_logged{false};
 };
 DrawState D;
@@ -1587,6 +1588,17 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     }
     D.drawn++;
     D.written_since_barrier = true;
+    for (uint32_t i = 0; i < 8; ++i)
+        if (colors[i]) D.target_draws[colors[i]->addr]++;
+    if (D.drawn <= 80 || D.drawn % 1500 == 0) {
+        DLOG("draw #%llu: target 0x%llx %ux%u (area %ux%u) vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u prim %d topo %d %s count %u x%u "
+             "vs 0x%llx ps 0x%llx color mask 0x%x blend %d depth %d/%d pass %s\n",
+             (unsigned long long)D.drawn, (unsigned long long)rs.color[0].address, colors[0] ? colors[0]->w : 0, colors[0] ? colors[0]->h : 0,
+             area_w, area_h, vp.origin_x, vp.origin_y, vp.width, vp.height, vp.znear, vp.zfar, sc.offset.x, sc.offset.y, sc.extent.width,
+             sc.extent.height, (int)rs.raster.prim, (int)topo, direct_index ? "indexed" : "arrays", draw_count, args.num_instances,
+             (unsigned long long)vs_addr, (unsigned long long)ps_addr, (unsigned)rs.blend[0].write_mask, (int)rs.blend[0].enable,
+             (int)rs.ds.depth_test, (int)rs.ds.depth_write, D.pass_open ? "open" : "closed");
+    }
     return true;
 }
 
@@ -1686,6 +1698,7 @@ void PrintDrawStats() {
             any = true;
         }
     fprintf(stderr, "%s\n", any ? "" : " none");
+    for (auto& kv : D.target_draws) DLOG("  draws into target 0x%llx: %llu\n", (unsigned long long)kv.first, (unsigned long long)kv.second);
 }
 
 void ShutdownDraw() {
