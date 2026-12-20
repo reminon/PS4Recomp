@@ -9,7 +9,9 @@
 //      ps4_host_run_main_loop, the looper that serves the window and the input queue here.
 //
 // The game directory is the one named in /sdcard/PS4Recomp/game.txt when that file exists, else
-// the first directory (by name) of /sdcard/PS4Recomp that holds guest_image.bin. The game's files
+// the one named like the app: an app whose package is org.ps4recomp.<name> (one APK per game, see
+// scripts/build-android-apk.sh) uses /sdcard/PS4Recomp/<name>. Only a generic app (package
+// org.ps4recomp.game) takes the first directory (by name) that holds guest_image.bin. The game's files
 // and guest_image.bin live there together. Saves and settings go to /sdcard/PS4Recomp/data
 // (PS4RECOMP_DATA_DIR) unless the environment names another place. PS4_LOCALES carries the
 // system language for the settings (ps4_settings_host.c).
@@ -267,6 +269,23 @@ static bool has_image(const char *dir) {
 
 static int cmp_names(const void *x, const void *y) { return strcmp(*(char *const *)x, *(char *const *)y); }
 
+// The <name> of this app's package org.ps4recomp.<name>, read from the process name. Empty when
+// the package is not of that form or is the generic org.ps4recomp.game.
+static void package_game_name(char *out, size_t n) {
+    static const char prefix[] = "org.ps4recomp.";
+    char proc[256] = {0};
+    out[0] = '\0';
+    FILE *f = fopen("/proc/self/cmdline", "r");
+    if (!f) return;
+    size_t got = fread(proc, 1, sizeof(proc) - 1, f);
+    fclose(f);
+    proc[got] = '\0';
+    if (strncmp(proc, prefix, sizeof(prefix) - 1) != 0) return;
+    const char *name = proc + sizeof(prefix) - 1;
+    if (!name[0] || strchr(name, '/') || strchr(name, ':') || strcmp(name, "game") == 0) return;
+    snprintf(out, n, "%s", name);
+}
+
 // Writes the game directory to out. False when there is none.
 static bool find_game_dir(char *out, size_t n) {
     char choice[256] = {0};
@@ -275,10 +294,12 @@ static bool find_game_dir(char *out, size_t n) {
         if (fgets(choice, sizeof(choice), f)) choice[strcspn(choice, "\r\n")] = '\0';
         fclose(f);
     }
+    if (!choice[0]) package_game_name(choice, sizeof(choice));
     if (choice[0] && !strchr(choice, '/')) {
         snprintf(out, n, "%s/%s", ROOT_DIR, choice);
         if (has_image(out)) return true;
-        fprintf(stderr, "[ps4-android] game.txt names %s, which has no guest_image.bin\n", out);
+        fprintf(stderr, "[ps4-android] this app's game folder is %s, which has no guest_image.bin "
+                "(copy the game's files and guest_image.bin there)\n", out);
         return false;
     }
     DIR *d = opendir(ROOT_DIR);
