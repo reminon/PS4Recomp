@@ -1655,12 +1655,15 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     // ---- state and draw
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     const ps4gnm::Viewport& vp = rs.viewports[0];
+    // The renderer's viewport is Metal's: y_fb = origin_y + height * (1 - ndc_y) / 2 (the height is negative when
+    // the guest flips). Vulkan has y_fb = y + h * (1 + ndc_y) / 2, so y = origin_y + height and h = -height; that
+    // is exact for both signs and keeps the viewport where the guest put it.
     VkViewport v{};
     v.x = (float)vp.origin_x;
-    v.width = vp.width > 0 ? (float)vp.width : (float)area_w;
-    const float vh = vp.height > 0 ? (float)vp.height : (float)area_h;
-    v.y = (float)vp.origin_y + vh;
-    v.height = -vh;
+    v.width = vp.width != 0 ? (float)vp.width : (float)area_w;
+    const float mh = vp.height != 0 ? (float)vp.height : (float)area_h;
+    v.y = (float)vp.origin_y + mh;
+    v.height = -mh;
     v.minDepth = (float)vp.znear;
     v.maxDepth = (float)vp.zfar;
     vkCmdSetViewport(cmd, 0, 1, &v);
