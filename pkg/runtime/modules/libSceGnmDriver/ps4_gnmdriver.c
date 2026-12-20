@@ -10,6 +10,7 @@
 #include "ps4_gnm_metal.h"
 #include "ps4_equeue.h"
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -1235,6 +1236,28 @@ static int32_t ps4_gnm_process_command_buffers(GuestContext *ctx, uint32_t count
     return ps4_gnm_metal_process_command_buffers(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
 }
 
+// Time spent in the command processor against wall time, printed every 240 submits: the rest of the
+// wall time is the game's own code (and its waits).
+static void gnm_process_timed(GuestContext *ctx, uint32_t count, const uint64_t *dcb_gpu_addrs, const uint32_t *dcb_sizes_in_bytes,
+                              const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes) {
+    static uint64_t spent_ns, submits, window_start_ns;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    ps4_gnm_process_command_buffers(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const uint64_t a_ns = (uint64_t)a.tv_sec * 1000000000ull + (uint64_t)a.tv_nsec;
+    const uint64_t now_ns = (uint64_t)b.tv_sec * 1000000000ull + (uint64_t)b.tv_nsec;
+    if (!window_start_ns) window_start_ns = a_ns;
+    spent_ns += now_ns - a_ns;
+    if (++submits % 240 == 0) {
+        const double wall_ms = (double)(now_ns - window_start_ns) / 1e6;
+        fprintf(stderr, "[gnm] last 240 submits: %.1f ms wall each, %.1f ms of it in command processing, %.1f ms elsewhere (game code and waits)\n",
+                wall_ms / 240, (double)spent_ns / 1e6 / 240, (wall_ms - (double)spent_ns / 1e6) / 240);
+        spent_ns = 0;
+        window_start_ns = now_ns;
+    }
+}
+
 int32_t sceGnmSubmitCommandBuffers(GuestContext *ctx, uint32_t count,
                                    const uint64_t *dcb_gpu_addrs, const uint32_t *dcb_sizes_in_bytes,
                                    const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes) {
@@ -1257,7 +1280,7 @@ int32_t sceGnmSubmitCommandBuffers(GuestContext *ctx, uint32_t count,
     }
 
     pthread_mutex_lock(&g_gnm_mutex);
-    ps4_gnm_process_command_buffers(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
+    gnm_process_timed(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
     pthread_mutex_unlock(&g_gnm_mutex);
 
     return ORBIS_GNM_OK;
@@ -1301,7 +1324,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx, uint32_t count,
     }
 
     pthread_mutex_lock(&g_gnm_mutex);
-    ps4_gnm_process_command_buffers(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
+    gnm_process_timed(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
     g_submitted_frames++;
     pthread_mutex_unlock(&g_gnm_mutex);
 

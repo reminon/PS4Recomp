@@ -592,7 +592,7 @@ bool ps4_vfs_is_virtual_fd(int fd) {
           fd < PS4_VFS_VIRTUAL_FD_BASE + MAX_VIRTUAL_FILES);
 }
 
-int ps4_vfs_open(const char *guest_path, int host_flags, mode_t mode) {
+static int vfs_open_impl(const char *guest_path, int host_flags, mode_t mode) {
   if (!guest_path) {
     errno = EFAULT;
     return -1;
@@ -725,7 +725,7 @@ int ps4_vfs_close(int fd) {
   return close(fd);
 }
 
-ssize_t ps4_vfs_read(int fd, void *buf, size_t count) {
+static ssize_t vfs_read_impl(int fd, void *buf, size_t count) {
   if (ps4_vfs_is_virtual_fd(fd)) {
     int slot = fd - PS4_VFS_VIRTUAL_FD_BASE;
     pthread_mutex_lock(&g_vfile_mutex);
@@ -797,7 +797,7 @@ ssize_t ps4_vfs_read(int fd, void *buf, size_t count) {
   return read(fd, buf, count);
 }
 
-ssize_t ps4_vfs_pread(int fd, void *buf, size_t count, off_t offset) {
+static ssize_t vfs_pread_impl(int fd, void *buf, size_t count, off_t offset) {
   if (ps4_vfs_is_virtual_fd(fd)) {
     int slot = fd - PS4_VFS_VIRTUAL_FD_BASE;
     pthread_mutex_lock(&g_vfile_mutex);
@@ -1122,4 +1122,51 @@ void ps4_vfs_destroy(void) {
 
   ps4_datx_destroy();
   ps4_pak_destroy();
+}
+
+// Trace of the reads on .at9 music files (the first 120 events): descriptor, size asked, offset, what came back.
+static int g_at9_fd[16];
+static int g_at9_fds;
+static int g_at9_events;
+static pthread_mutex_t g_at9_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void at9_trace_note(const char *what, int fd, size_t want, long long offset, long long got) {
+  pthread_mutex_lock(&g_at9_mutex);
+  if (g_at9_events < 120) {
+    for (int i = 0; i < g_at9_fds; i++) {
+      if (g_at9_fd[i] == fd) {
+        g_at9_events++;
+        printf("[ps4-at9] %s fd=%d want=%zu offset=%lld -> %lld\n", what, fd, want, offset, got);
+        fflush(stdout);
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_at9_mutex);
+}
+
+int ps4_vfs_open(const char *guest_path, int host_flags, mode_t mode) {
+  const int fd = vfs_open_impl(guest_path, host_flags, mode);
+  pthread_mutex_lock(&g_at9_mutex);
+  for (int i = 0; i < g_at9_fds; i++) {
+    if (g_at9_fd[i] == fd) {
+      g_at9_fd[i] = g_at9_fd[--g_at9_fds];
+      break;
+    }
+  }
+  if (fd >= 0 && guest_path && strstr(guest_path, ".at9") && g_at9_fds < 16) g_at9_fd[g_at9_fds++] = fd;
+  pthread_mutex_unlock(&g_at9_mutex);
+  return fd;
+}
+
+ssize_t ps4_vfs_read(int fd, void *buf, size_t count) {
+  const ssize_t r = vfs_read_impl(fd, buf, count);
+  at9_trace_note("read", fd, count, -1, (long long)r);
+  return r;
+}
+
+ssize_t ps4_vfs_pread(int fd, void *buf, size_t count, off_t offset) {
+  const ssize_t r = vfs_pread_impl(fd, buf, count, offset);
+  at9_trace_note("pread", fd, count, (long long)offset, (long long)r);
+  return r;
 }
