@@ -1124,23 +1124,24 @@ void ps4_vfs_destroy(void) {
   ps4_pak_destroy();
 }
 
-// Trace of the reads on .at9 music files (the first 120 events): descriptor, size asked, offset, what came back.
+// Trace of the reads on .at9 music files: for each open, the first 3 reads and then every 256th, with the running total.
 static int g_at9_fd[16];
+static unsigned long long g_at9_reads[16];
+static unsigned long long g_at9_bytes[16];
 static int g_at9_fds;
-static int g_at9_events;
 static pthread_mutex_t g_at9_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void at9_trace_note(const char *what, int fd, size_t want, long long offset, long long got) {
   pthread_mutex_lock(&g_at9_mutex);
-  if (g_at9_events < 120) {
-    for (int i = 0; i < g_at9_fds; i++) {
-      if (g_at9_fd[i] == fd) {
-        g_at9_events++;
-        printf("[ps4-at9] %s fd=%d want=%zu offset=%lld -> %lld\n", what, fd, want, offset, got);
-        fflush(stdout);
-        break;
-      }
+  for (int i = 0; i < g_at9_fds; i++) {
+    if (g_at9_fd[i] != fd) continue;
+    const unsigned long long n = ++g_at9_reads[i];
+    if (got > 0) g_at9_bytes[i] += (unsigned long long)got;
+    if (n <= 3 || n % 256 == 0) {
+      printf("[ps4-at9] %s #%llu fd=%d want=%zu offset=%lld -> %lld (%llu bytes so far)\n", what, n, fd, want, offset, got, g_at9_bytes[i]);
+      fflush(stdout);
     }
+    break;
   }
   pthread_mutex_unlock(&g_at9_mutex);
 }
@@ -1150,11 +1151,19 @@ int ps4_vfs_open(const char *guest_path, int host_flags, mode_t mode) {
   pthread_mutex_lock(&g_at9_mutex);
   for (int i = 0; i < g_at9_fds; i++) {
     if (g_at9_fd[i] == fd) {
-      g_at9_fd[i] = g_at9_fd[--g_at9_fds];
+      printf("[ps4-at9] fd=%d reused after %llu reads, %llu bytes\n", fd, g_at9_reads[i], g_at9_bytes[i]);
+      g_at9_fd[i] = g_at9_fd[g_at9_fds - 1];
+      g_at9_reads[i] = g_at9_reads[g_at9_fds - 1];
+      g_at9_bytes[i] = g_at9_bytes[g_at9_fds - 1];
+      --g_at9_fds;
       break;
     }
   }
-  if (fd >= 0 && guest_path && strstr(guest_path, ".at9") && g_at9_fds < 16) g_at9_fd[g_at9_fds++] = fd;
+  if (fd >= 0 && guest_path && strstr(guest_path, ".at9") && g_at9_fds < 16) {
+    g_at9_fd[g_at9_fds] = fd;
+    g_at9_reads[g_at9_fds] = g_at9_bytes[g_at9_fds] = 0;
+    g_at9_fds++;
+  }
   pthread_mutex_unlock(&g_at9_mutex);
   return fd;
 }

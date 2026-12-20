@@ -170,11 +170,12 @@ DrawState D;
 // ---- Helpers --------------------------------------------------------------------------------------
 
 // Time spent inside the draw path, split by part; printed with the draw stats.
-enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfHead, kProfPre, kProfIndex, kProfVertex, kProfPass, kProfRecord, kProfParts };
+enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfHead, kProfPre, kProfIndex, kProfVertex, kProfPass, kProfRecord, kProfIdxRead, kProfIdxExpand, kProfIdxCopy, kProfParts };
 const char* const kProfName[kProfParts] = {"whole draw call", "texture change hash", "guest buffer copy", "flat buffer build",
                                            "shader lookup", "descriptor binding (all of it)", "pipeline lookup", "texture view lookup",
                                            "start of draw (state decode, targets)", "stage setup before indices", "index buffers",
-                                           "vertex buffers", "render pass begin", "rest (state and draw commands)"};
+                                           "vertex buffers", "render pass begin", "rest (state and draw commands)", "index: reading guest indices",
+                                           "index: expanding quads/fans", "index: copying them to the arena"};
 struct Prof {
     uint64_t ns[kProfParts] = {}, calls[kProfParts] = {}, bytes[kProfParts] = {};
 };
@@ -1569,6 +1570,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
                 NoteSkip(kSkipBind, "index buffer", ibase);
                 return true;
             }
+            ProfScope prof(kProfIdxRead);
             const uint8_t* ip = D.g->mem_base + ibase;
             src.resize(args.count);
             uint32_t mx = 0;
@@ -1587,13 +1589,19 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     bool direct_index = indexed && !rs.raster.needs_emulation;
     if (rs.raster.needs_emulation) {
         bool ok;
-        expanded = ExpandIndices(src, rs.raster.prim, &topo, &ok);
+        {
+            ProfScope prof(kProfIdxExpand);
+            expanded = ExpandIndices(src, rs.raster.prim, &topo, &ok);
+        }
         if (!ok) {
             NoteSkip(kSkipPrim, ps4gnm::NameOf(rs.raster.prim), (uint64_t)rs.raster.prim);
             return true;
         }
         if (expanded.empty()) return true;
-        have_ibuf = CopyBytes(expanded.data(), expanded.size() * 4, &ibuf);
+        {
+            ProfScope prof(kProfIdxCopy);
+            have_ibuf = CopyBytes(expanded.data(), expanded.size() * 4, &ibuf);
+        }
         itype = VK_INDEX_TYPE_UINT32;
         draw_count = (uint32_t)expanded.size();
         direct_index = true;
