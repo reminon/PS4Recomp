@@ -1027,6 +1027,8 @@ static bool ReserveAtrac9(Voice& v, uint32_t channel_works) {
 }
 
 static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
+    NGS2_WARN(200, "voice 0x%llx setup: waveform type 0x%x, %u channels, %u Hz, config 0x%08x\n", (unsigned long long)v.handle,
+              format.waveformType, format.numChannels, format.sampleRate, format.configData);
     EndVoice(v);
     Sampler& s = v.sampler;
     const bool custom_sampler = v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER;
