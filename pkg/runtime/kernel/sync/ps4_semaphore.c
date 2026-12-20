@@ -31,6 +31,7 @@
 // semaphore deleted while threads wait on it is freed after they leave, and a call on a deleted
 // semaphore fails (EINVAL / ESRCH) instead of touching freed memory; the guest sem_t holds a
 // table id, not a host pointer.
+#include "../threading/ps4_wait_report.h"
 #include "ps4_semaphore.h"
 #include "ps4_handle_table.h"
 #include "ps4_threading.h"
@@ -671,7 +672,9 @@ void shim_sceKernelDeleteSema(GuestContext *ctx) {
 
 void shim_sceKernelWaitSema(GuestContext *ctx) {
     uint32_t *pTimeout = ctx->rdx ? (uint32_t *)(ctx->mem_base + ctx->rdx) : NULL;
+    ps4_wait_begin("sema", ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceKernelWaitSema((OrbisKernelSema)ctx->rdi, (int32_t)ctx->rsi, pTimeout);
+    ps4_wait_end();
     SHIM_RETURN();
 }
 

@@ -17,6 +17,7 @@
 // - Null event pointers in the sceKernelGetEvent* calls give 0 (shadPS4 asserts), and
 //   sceKernelAddHRTimerEvent fails with EFAULT for a null timespec and EINVAL for a bad one.
 
+#include "../threading/ps4_wait_report.h"
 #include "ps4_equeue.h"
 #include "ps4_handle_table.h"
 #include "ps4_net.h"
@@ -758,8 +759,11 @@ void shim_sceKernelCreateEqueue(GuestContext *ctx) {
 void shim_sceKernelDeleteEqueue(GuestContext *ctx) { RET_SCE(sceKernelDeleteEqueue((int32_t)ctx->rdi)); }
 
 void shim_sceKernelWaitEqueue(GuestContext *ctx) {
-    RET_SCE(sceKernelWaitEqueue((int32_t)ctx->rdi, gptr(ctx, ctx->rsi), (int)ctx->rdx, gptr(ctx, ctx->rcx),
-                                gptr(ctx, ctx->r8)));
+    ps4_wait_begin("equeue", ctx->rdi);
+    const int wr = sceKernelWaitEqueue((int32_t)ctx->rdi, gptr(ctx, ctx->rsi), (int)ctx->rdx, gptr(ctx, ctx->rcx),
+                                       gptr(ctx, ctx->r8));
+    ps4_wait_end();
+    RET_SCE(wr);
 }
 
 // udata values are opaque guest values, copied back verbatim into the guest's events.

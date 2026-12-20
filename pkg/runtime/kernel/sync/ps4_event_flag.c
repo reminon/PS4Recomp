@@ -21,6 +21,7 @@
 // (UNREACHABLE); here they fail with EINVAL. A waiter that is granted, canceled or deleted is
 // taken off the queue at once instead of when it wakes, so a second Set before it runs cannot
 // apply its clear mode twice. Flags live in a refcounted handle table (ps4_handle_table.h).
+#include "../threading/ps4_wait_report.h"
 #include "ps4_event_flag.h"
 #include "ps4_handle_table.h"
 #include "ps4_threading.h"
@@ -386,8 +387,10 @@ void shim_sceKernelPollEventFlag(GuestContext *ctx) {
 }
 
 void shim_sceKernelWaitEventFlag(GuestContext *ctx) {
+    ps4_wait_begin("event flag", ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceKernelWaitEventFlag(ctx->rdi, ctx->rsi, (uint32_t)ctx->rdx,
                                                          guest_ptr(ctx, ctx->rcx), guest_ptr(ctx, ctx->r8));
+    ps4_wait_end();
     SHIM_RETURN();
 }
 

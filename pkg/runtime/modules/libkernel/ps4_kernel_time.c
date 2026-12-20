@@ -21,6 +21,7 @@
 //  * shadPS4 asserts on clock ids posix_clock_getres does not map (UNREACHABLE); here they fail
 //    with EINVAL, what FreeBSD's clock_getres returns for an unknown clock.
 //  * sceKernelSleep sleeps seconds * 1e6 microseconds in 64 bits; shadPS4 multiplies in 32 bits.
+#include "../../kernel/threading/ps4_wait_report.h"
 #include "ps4_kernel_time.h"
 
 #include <errno.h>
@@ -108,6 +109,7 @@ static int sleep_impl(const OrbisKernelTimespec *req, OrbisKernelTimespec *rem, 
     struct timespec request = {.tv_sec = (time_t)req->tv_sec, .tv_nsec = (long)req->tv_nsec};
     struct timespec remain = {0, 0};
     int ret;
+    ps4_wait_begin("sleep", (uint64_t)req->tv_sec * 1000000ull + (uint64_t)req->tv_nsec / 1000);
     while ((ret = nanosleep(&request, &remain)) < 0 && errno == EINTR) {
         if (interruptible) {
             break;
@@ -115,6 +117,7 @@ static int sleep_impl(const OrbisKernelTimespec *req, OrbisKernelTimespec *rem, 
         request = remain;
     }
     const bool interrupted = ret < 0 && errno == EINTR;
+    ps4_wait_end();
     if (rem) {
         rem->tv_sec = interrupted ? remain.tv_sec : 0;
         rem->tv_nsec = interrupted ? remain.tv_nsec : 0;

@@ -13,6 +13,7 @@
 // - pthread_cond_signalto_np wakes every waiter of the condition when the target thread waits
 //   on it (the others return as from a spurious wake-up).
 // - pthread_rwlockattr_settype_np checks the new type; shadPS4 checks the attribute's old one.
+#include "../threading/ps4_wait_report.h"
 #include "recomp_runtime.h"
 #include "ps4_sync.h"
 #include "ps4_sync_objects.h"
@@ -1318,10 +1319,17 @@ int ps4_guest_cond_wait(GuestContext *ctx, uint64_t cond_addr, uint64_t mutex_ad
   if (!cond_addr || !mutex_addr) return EINVAL;
   CondNode *c = get_host_cond(sync_handle(ctx, cond_addr, 0));
   GuestMutex *m = get_host_mutex(sync_handle(ctx, mutex_addr, 0));
-  if (usec == 0) return gm_cond_wait(m, c, guest_owner_id(ctx), NULL);
-  struct timespec ts;
-  abs_from_usec(&ts, usec);
-  return gm_cond_wait(m, c, guest_owner_id(ctx), &ts);
+  ps4_wait_begin("cond", cond_addr);
+  int r;
+  if (usec == 0) {
+    r = gm_cond_wait(m, c, guest_owner_id(ctx), NULL);
+  } else {
+    struct timespec ts;
+    abs_from_usec(&ts, usec);
+    r = gm_cond_wait(m, c, guest_owner_id(ctx), &ts);
+  }
+  ps4_wait_end();
+  return r;
 }
 
 void shim_pthread_cond_init(GuestContext *ctx) { RET_POSIX(cond_init(ctx, ctx->rdi, ctx->rsi)); }
@@ -1335,7 +1343,10 @@ void shim_pthread_cond_setname_np(GuestContext *ctx) { RET_POSIX(ctx->rsi ? 0 : 
 static int cond_wait(GuestContext *ctx) {
   CondNode *c = get_host_cond(sync_handle(ctx, ctx->rdi, 0));
   GuestMutex *m = get_host_mutex(sync_handle(ctx, ctx->rsi, 0));
-  return gm_cond_wait(m, c, guest_owner_id(ctx), NULL);
+  ps4_wait_begin("cond", ctx->rdi);
+  const int r = gm_cond_wait(m, c, guest_owner_id(ctx), NULL);
+  ps4_wait_end();
+  return r;
 }
 SYNC_SHIMS(cond_wait, CondWait, cond_wait)
 
@@ -1366,7 +1377,10 @@ void shim_pthread_cond_timedwait(GuestContext *ctx) {
   CondNode *c = get_host_cond(h);
   GuestMutex *m = get_host_mutex(sync_handle(ctx, ctx->rsi, 0));
   cond_deadline(ctx, h, &abs, &deadline);
-  RET_POSIX(gm_cond_wait(m, c, guest_owner_id(ctx), &deadline));
+  ps4_wait_begin("cond (timed)", ctx->rdi);
+  const int r = gm_cond_wait(m, c, guest_owner_id(ctx), &deadline);
+  ps4_wait_end();
+  RET_POSIX(r);
 }
 
 // pthread_cond_reltimedwait_np(cond, mutex, usec) and scePthreadCondTimedwait: a wait of at
@@ -1376,7 +1390,10 @@ static int cond_reltimedwait(GuestContext *ctx) {
   GuestMutex *m = get_host_mutex(sync_handle(ctx, ctx->rsi, 0));
   struct timespec ts;
   abs_from_usec(&ts, ctx->rdx);
-  return gm_cond_wait(m, c, guest_owner_id(ctx), &ts);
+  ps4_wait_begin("cond (timed)", ctx->rdi);
+  const int r = gm_cond_wait(m, c, guest_owner_id(ctx), &ts);
+  ps4_wait_end();
+  return r;
 }
 SYNC_SHIMS(cond_reltimedwait_np, CondTimedwait, cond_reltimedwait)
 
