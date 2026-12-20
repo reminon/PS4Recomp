@@ -42,6 +42,12 @@ int32_t sceErrorDialogInitialize(void) {
     return rc;
 }
 
+// Error codes of the network stack: NET (0x8041xxxx), HTTP and SSL (0x8043xxxx), and NP/PSN (0x8055xxxx).
+static bool error_is_network_class(uint32_t code) {
+    const uint32_t family = code & 0xFFFF0000u;
+    return family == 0x80410000u || family == 0x80430000u || family == 0x80550000u;
+}
+
 int32_t sceErrorDialogOpen(const OrbisErrorDialogParam *param) {
     pthread_mutex_lock(&g_mu);
     if (g_status != ERROR_DIALOG_STATUS_INITIALIZED && g_status != ERROR_DIALOG_STATUS_FINISHED) {
@@ -65,6 +71,13 @@ int32_t sceErrorDialogOpen(const OrbisErrorDialogParam *param) {
     pthread_mutex_unlock(&g_mu);
 
     fprintf(stderr, "[ps4-error-dialog] error code 0x%08X\n", (uint32_t)param->errorCode);
+    if (error_is_network_class((uint32_t)param->errorCode)) {
+        // The device is offline by design: a network or PSN failure is not shown. The game sees the dialog
+        // open and be dismissed at once, as if the player had pressed OK.
+        fprintf(stderr, "[ps4-error-dialog] network error, dialog suppressed\n");
+        ps4_error_dialog_finish(serial);
+        return 0;
+    }
     if (!ps4_error_dialog_ui_show(serial, message)) ps4_error_dialog_finish(serial);
     return 0;
 }
