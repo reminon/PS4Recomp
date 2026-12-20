@@ -944,6 +944,12 @@ GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, c
     }
 
     gcn_status status = GCN_OK;
+#if !defined(GCN_HAVE_MSL)
+    if (desc->flags & GCN_COMPILE_EMIT_MSL) {
+        CopyErr(err, err_size, "this build has no SPIR-V to MSL conversion (GCN_BUILD_MSL=OFF)");
+        return GCN_ERR_MSL;
+    }
+#else
     if (desc->flags & GCN_COMPILE_EMIT_MSL) {
         gcn_msl_options mo;
         if (desc->msl) {
@@ -996,6 +1002,7 @@ GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, c
             status = GCN_ERR_MSL;
         }
     }
+#endif
     *out = sh.release();
     return status;
 }
@@ -1034,6 +1041,11 @@ GCN_API char* gcn_spirv_to_msl(const uint32_t* spirv, size_t num_words, const gc
     } else {
         gcn_msl_options_default(&mo);
     }
+#if !defined(GCN_HAVE_MSL)
+    (void)mo;
+    CopyErr(err, err_size, "this build has no SPIR-V to MSL conversion (GCN_BUILD_MSL=OFF)");
+    return nullptr;
+#else
     std::vector<u32> words(spirv, spirv + num_words);
     std::string msl, e;
     const GcnShim::HostFpEnvScope fp_env; // SPIRV-Cross prints float literals through a double
@@ -1044,6 +1056,7 @@ GCN_API char* gcn_spirv_to_msl(const uint32_t* spirv, size_t num_words, const gc
     char* r = static_cast<char*>(std::malloc(msl.size() + 1));
     std::memcpy(r, msl.c_str(), msl.size() + 1);
     return r;
+#endif
 }
 
 GCN_API void gcn_free(void* p) {
