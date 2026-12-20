@@ -1616,6 +1616,17 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     (void)tiling_mode;
     if (!D.ok) return false;
     Target* t = FindColorTarget(addr);
+    static int logged;
+    if (logged++ < 6) {
+        DLOG("present 0x%llx %ux%u: %s (%zu color targets known:", (unsigned long long)addr, width, height,
+             t ? "matches a render target" : "NO render target at that address", D.colors.size());
+        int n = 0;
+        for (auto& kv : D.colors) {
+            if (n++ >= 6) break;
+            fprintf(stderr, " 0x%llx %ux%u fmt %d", (unsigned long long)kv.first, kv.second->w, kv.second->h, (int)kv.second->fmt);
+        }
+        fprintf(stderr, ")\n");
+    }
     bool srgb = false;
     const ps4gnm::RowFmt rf = t ? RowFmtOf(t->fmt, &srgb) : ps4gnm::RowFmt::Unknown;
     if (!t || rf == ps4gnm::RowFmt::Unknown) return false;
