@@ -1725,6 +1725,7 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     return true;
 }
 
+void TraceDraw(Target* t, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     ProfScope prof_draw(kProfDraw);
     Lap lap;
@@ -2181,6 +2182,20 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
              (unsigned long long)c0.address, (int)c0.fast_clear, (int)c0.compression, (int)c0.dcc, (unsigned long long)c0.cmask_address,
              (unsigned long long)c0.fmask_address, c0.clear_word0, c0.clear_word1, (unsigned)c0.base_slice);
     }
+    {
+        static const uint64_t trace_addr = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
+        static const long trace_frame = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
+        if (trace_addr && (long)D.presented == trace_frame && colors[0] && colors[0]->addr == trace_addr) {
+            char info[400];
+            snprintf(info, sizeof info,
+                     "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cull %d",
+                     (unsigned long long)vs_addr, (unsigned long long)ps_addr, direct_index ? "indexed" : "arrays", draw_count,
+                     args.num_instances, vp.origin_x, vp.origin_y, vp.width, vp.height, vp.znear, vp.zfar, sc.offset.x, sc.offset.y,
+                     sc.extent.width, sc.extent.height, (int)rs.blend[0].enable, (unsigned)rs.blend[0].write_mask, (int)rs.ds.depth_test,
+                     (int)rs.ds.depth_write, (int)rs.raster.cull_front_and_back);
+            TraceDraw(colors[0], D.drawn, info);
+        }
+    }
     return true;
 }
 
@@ -2202,6 +2217,83 @@ ps4gnm::RowFmt RowFmtOf(VkFormat f, bool* srgb) {
 }
 Chunk g_readback;
 } // namespace
+
+uint32_t DumpBytesPerPixel(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: return 1;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_R16G16_SFLOAT: return 4;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
+    case VK_FORMAT_R16_SFLOAT: return 2;
+    default: return 0;
+    }
+}
+
+void DecodeTexel(VkFormat fmt, const uint8_t* p, float* v) {
+    v[0] = v[1] = v[2] = 0;
+    v[3] = 1;
+    switch (fmt) {
+    case VK_FORMAT_R8_UNORM: v[0] = p[0] / 255.f; break;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+        for (int i = 0; i < 4; ++i) v[i] = p[i] / 255.f;
+        break;
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+        v[0] = p[2] / 255.f; v[1] = p[1] / 255.f; v[2] = p[0] / 255.f; v[3] = p[3] / 255.f;
+        break;
+    case VK_FORMAT_R16_SFLOAT: v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); break;
+    case VK_FORMAT_R16G16_SFLOAT:
+        v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); v[1] = ps4vkclear::Half(p[2] | (p[3] << 8));
+        break;
+    default:
+        for (int i = 0; i < 4; ++i) v[i] = ps4vkclear::Half(p[2 * i] | (p[2 * i + 1] << 8));
+        break;
+    }
+}
+
+// Debug: PS4_VK_TRACE_TARGET=<hex address> with PS4_VK_DUMP_FRAME=<n>: after every draw into that target during the n-th
+// presented frame, logs the draw (shaders, counts, viewport, scissor, blend) and, when the target's picture changed, writes
+// it as an eighth-size PPM (trace_<draw>.ppm). The first file that shows something wrong names the draw that caused it.
+void TraceDraw(Target* t, uint64_t n, const char* info) {
+    static std::vector<uint8_t> last;
+    static int files;
+    const uint32_t bpp = DumpBytesPerPixel(t->fmt);
+    if (!bpp || t->samples != 1) return;
+    VkCommandBuffer cmd = Cmd();
+    EndPass(cmd);
+    Barrier(cmd);
+    VkBuffer buf;
+    VkDeviceSize off;
+    uint8_t* host;
+    if (!ArenaAlloc((VkDeviceSize)t->w * t->h * bpp, &buf, &off, &host)) return;
+    VkBufferImageCopy rg{};
+    rg.bufferOffset = off;
+    rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rg.imageExtent = {t->w, t->h, 1};
+    vkCmdCopyImageToBuffer(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &rg);
+    Barrier(cmd);
+    ps4draw::Flush(true);
+    const uint32_t qw = std::max(1u, t->w / 8), qh = std::max(1u, t->h / 8);
+    std::vector<uint8_t> img((size_t)qw * qh * 3);
+    for (uint32_t y = 0; y < qh; ++y)
+        for (uint32_t x = 0; x < qw; ++x) {
+            float v[4];
+            DecodeTexel(t->fmt, host + ((size_t)(y * 8) * t->w + x * 8) * bpp, v);
+            for (int c = 0; c < 3; ++c) img[((size_t)y * qw + x) * 3 + c] = (uint8_t)(std::min(1.f, std::max(0.f, v[c])) * 255.f + 0.5f);
+        }
+    const bool changed = img != last;
+    DLOG("trace draw #%llu: %s%s\n", (unsigned long long)n, info, changed ? " [target changed]" : "");
+    if (!changed || files >= 150) return;
+    last = img;
+    const char* dir = getenv("PS4_VK_DUMP_DIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/trace_%05llu.ppm", dir ? dir : "/sdcard/PS4Recomp", (unsigned long long)n);
+    if (FILE* f = fopen(path, "wb")) {
+        fprintf(f, "P6\n%u %u\n255\n", qw, qh);
+        fwrite(img.data(), 1, img.size(), f);
+        fclose(f);
+        files++;
+    }
+}
 
 // Debug: PS4_VK_DUMP_FRAME=<n> in env.txt writes every colour target the renderer knows, at the n-th presented frame, to
 // PS4_VK_DUMP_DIR (default /sdcard/PS4Recomp) as a quarter-size PPM, and logs each target's per-channel minimum, maximum and
@@ -2255,25 +2347,7 @@ void DumpTargets() {
         const uint32_t qw = std::max(1u, t->w / 4), qh = std::max(1u, t->h / 4);
         std::vector<uint8_t> img((size_t)qw * qh * 3);
         auto texel = [&](uint32_t x, uint32_t y, float* v) {
-            const uint8_t* p = o.host + ((size_t)y * t->w + x) * o.bpp;
-            v[0] = v[1] = v[2] = 0;
-            v[3] = 1;
-            switch (t->fmt) {
-            case VK_FORMAT_R8_UNORM: v[0] = p[0] / 255.f; break;
-            case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
-                for (int i = 0; i < 4; ++i) v[i] = p[i] / 255.f;
-                break;
-            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
-                v[0] = p[2] / 255.f; v[1] = p[1] / 255.f; v[2] = p[0] / 255.f; v[3] = p[3] / 255.f;
-                break;
-            case VK_FORMAT_R16_SFLOAT: v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); break;
-            case VK_FORMAT_R16G16_SFLOAT:
-                v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); v[1] = ps4vkclear::Half(p[2] | (p[3] << 8));
-                break;
-            default:
-                for (int i = 0; i < 4; ++i) v[i] = ps4vkclear::Half(p[2 * i] | (p[2 * i + 1] << 8));
-                break;
-            }
+            DecodeTexel(t->fmt, o.host + ((size_t)y * t->w + x) * o.bpp, v);
         };
         for (uint32_t y = 0; y < t->h; y += 4)
             for (uint32_t x = 0; x < t->w; x += 4) {
