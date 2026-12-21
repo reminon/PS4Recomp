@@ -410,21 +410,35 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
 
   // HLE modules tell host pointers from guest addresses by range ([mem_base, mem_base + size)
   // vs. [0, size)), so the host mapping must lie above every guest address.
-  uint8_t *mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
-                                 MAP_ANON | MAP_PRIVATE, -1, 0);
-  if (mem == MAP_FAILED) {
-    perror("mmap guest memory");
-    free(ctx);
-    return NULL;
+  // The mapping is only address space (pages are committed on touch), so it is made MAP_NORESERVE:
+  // without it the kernel's overcommit check refuses anything larger than RAM plus swap. A host
+  // with a smaller virtual address space (Android arm64 kernels commonly have 39 bits, 512 GB) cannot
+  // hold 2 TB, and the mapping must also sit above every guest address, so a default size is halved
+  // until the host accepts it. A size asked for explicitly (argument or PS4_RECOMP_MEM) is not changed.
+  const int size_is_default = (guest_mem_sz == 0x20000000000ULL) && !getenv("PS4_RECOMP_MEM");
+  const size_t floor_sz = (image_size + 0x20000ULL > 0x100000000ULL) ? image_size + 0x20000ULL : 0x100000000ULL;
+  uint8_t *mem = (uint8_t *)MAP_FAILED;
+  for (;;) {
+    mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
+                          MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+    int err = errno;
+    if (mem != MAP_FAILED && (uintptr_t)mem >= guest_mem_sz) break;
+    if (mem != MAP_FAILED) {
+      fprintf(stderr, "[ps4-recomp] guest memory at host %p overlaps guest addresses below 0x%llx\n",
+              (void *)mem, (unsigned long long)guest_mem_sz);
+      munmap(mem, guest_mem_sz);
+      mem = (uint8_t *)MAP_FAILED;
+      err = ENOMEM;
+    } else {
+      fprintf(stderr, "[ps4-recomp] mmap of 0x%llx bytes of guest memory failed: %s\n",
+              (unsigned long long)guest_mem_sz, strerror(err));
+    }
+    if (!size_is_default || guest_mem_sz / 2 < floor_sz) {
+      free(ctx);
+      return NULL;
+    }
+    guest_mem_sz /= 2;
   }
-  if ((uintptr_t)mem < guest_mem_sz) {
-    fprintf(stderr, "[ps4-recomp] guest memory at host %p overlaps guest addresses below 0x%llx\n",
-            (void *)mem, (unsigned long long)guest_mem_sz);
-    munmap(mem, guest_mem_sz);
-    free(ctx);
-    return NULL;
-  }
-
   ctx->mem_base = mem;
   ctx->mem_size = guest_mem_sz;
   fprintf(stderr, "[ps4-recomp] guest memory at host %p (0x%llx bytes)\n", (void *)mem,
