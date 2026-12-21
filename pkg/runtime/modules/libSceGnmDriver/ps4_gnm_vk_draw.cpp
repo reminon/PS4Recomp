@@ -1640,9 +1640,12 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         D.compute_runs++;
         D.compute_words_back += changed;
         static int logged_wb;
-        if (logged_wb++ < 6)
+        if (logged_wb++ < 6) {
             DLOG("compute program 0x%llx: %llu words written back to %zu guest buffers\n", (unsigned long long)addr, (unsigned long long)changed,
                  so.write_back.size());
+            for (const WriteBack& wb : so.write_back)
+                DLOG("  written guest buffer 0x%llx, %llu bytes\n", (unsigned long long)wb.guest, (unsigned long long)wb.bytes);
+        }
     }
     static int logged;
     if (logged++ < 4) DLOG("compute program 0x%llx dispatched %ux%ux%u groups\n", (unsigned long long)addr, x, y, z);
@@ -2074,6 +2077,10 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
              sc.extent.height, (int)rs.raster.prim, (int)topo, direct_index ? "indexed" : "arrays", draw_count, args.num_instances,
              (unsigned long long)vs_addr, (unsigned long long)ps_addr, (unsigned)rs.blend[0].write_mask, (int)rs.blend[0].enable,
              (int)rs.ds.depth_test, (int)rs.ds.depth_write, D.pass_open ? "open" : "closed");
+        const auto& c0 = rs.color[0];
+        DLOG("  target 0x%llx: fast_clear %d compression %d dcc %d cmask 0x%llx fmask 0x%llx clear words 0x%08x 0x%08x base slice %u\n",
+             (unsigned long long)c0.address, (int)c0.fast_clear, (int)c0.compression, (int)c0.dcc, (unsigned long long)c0.cmask_address,
+             (unsigned long long)c0.fmask_address, c0.clear_word0, c0.clear_word1, (unsigned)c0.base_slice);
     }
     return true;
 }
