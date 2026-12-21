@@ -341,10 +341,10 @@ static void ajm_dump(AjmInstance *inst, const uint8_t *data, size_t bytes) {
     static struct { uint32_t id; FILE *f; size_t total; } files[16];
     for (int i = 0; i < 16; ++i) {
         if (files[i].f && files[i].id == inst->id) {
-            if (files[i].f == (FILE *)1 || files[i].total >= (24u << 20)) return;
+            if (files[i].f == (FILE *)1 || files[i].total >= (8u << 20)) return;
             fwrite(data, 1, bytes, files[i].f);
             files[i].total += bytes;
-            if (files[i].total >= (24u << 20)) { fclose(files[i].f); files[i].f = (FILE *)1; }
+            if (files[i].total >= (8u << 20)) { fclose(files[i].f); files[i].f = (FILE *)1; }
             return;
         }
         if (!files[i].f) {
