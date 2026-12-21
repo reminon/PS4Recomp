@@ -46,6 +46,8 @@
 #include "ps4_gnm_resources.h"
 #include "ps4_gnm_surface.h"
 #include "ps4_gnm_vk.h"
+#include "ps4_gnm_buffer_fill.h"
+#include "ps4_gnm_vk_clear.h"
 #include "ps4_gnm_vk_formats.h"
 #include "ps4_metal_screen.h"
 
@@ -155,6 +157,10 @@ struct DrawState {
     VkSampler default_sampler = VK_NULL_HANDLE;
     Chunk dummy_buf;
     // the open render pass (dynamic rendering) of the open command buffer
+    // Fast clear (CMASK): the guest clears a colour target by filling its CMASK memory; the clear is taken by the next
+    // draw into the target (as ps4_gnm_draw.mm does), which clears the image to CB_COLOR*_CLEAR_WORD first.
+    std::unordered_map<uint64_t, bool> meta; // CMASK address of a target drawn into -> a clear is pending
+    uint64_t meta_fills = 0, meta_armed = 0, meta_taken = 0;
     bool pass_open = false;
     VkCommandBuffer pass_cmd = VK_NULL_HANDLE;
     std::string pass_key;
@@ -1592,6 +1598,20 @@ VkPipeline GetComputePipeline(Shader* cs, VkPipelineLayout layout) {
 
 // A compute dispatch of the graphics queue: reads sampled images and constant buffers, writes a storage image
 // (which the draws after it sample). false: not implemented for this program (the caller notes the skip).
+// The guest filled [addr, addr + size) (a CP DMA fill, or a compute shader that only stores): when that is the CMASK of a target
+// the renderer draws into, the target's next draw clears it.
+void NoteGuestFill(uint64_t addr, uint64_t size) {
+    D.meta_fills++;
+    auto it = D.meta.find(addr);
+    static int logged;
+    if (logged++ < 24)
+        DLOG("guest fill 0x%llx, %llu bytes: %s\n", (unsigned long long)addr, (unsigned long long)size,
+             it != D.meta.end() ? "a CMASK, fast clear armed" : "not a known CMASK");
+    if (it == D.meta.end()) return;
+    it->second = true;
+    D.meta_armed++;
+}
+
 bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z) {
     if (!SetupDraw(ctx) || !x || !y || !z) return false;
     gcn_runtime_info rt{};
@@ -1628,6 +1648,10 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         ps4draw::Flush(true);
         uint64_t changed = 0;
+        // a shader that only stores into a guest buffer is a fill; one over a CMASK is a fast clear
+        if (ps4gnm::IsBufferFill(cs->bufs, !cs->imgs.empty(), cs->info.has_bitwise_xor,
+                                 [](const auto& b) { return b.type == GCN_BUFFER_GUEST; }, [](uint32_t) { return 0u; }))
+            for (const WriteBack& wb : so.write_back) NoteGuestFill(wb.guest, wb.bytes);
         for (const WriteBack& wb : so.write_back) {
             uint8_t* dst = D.g->mem_base + wb.guest;
             for (uint64_t o = 0; o + 4 <= wb.bytes; o += 4) {
@@ -1984,6 +2008,32 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     }
 
     lap.skip();
+    // ---- fast clear: the targets whose CMASK the guest filled since their last draw start from their clear colour
+    for (uint32_t i = 0; i < 8; ++i) {
+        const auto& c = rs.color[i];
+        if (!colors[i] || !c.fast_clear || !c.cmask_address || c.base_slice != 0) continue;
+        auto mit = D.meta.emplace(c.cmask_address, false).first;
+        if (!mit->second) continue;
+        mit->second = false;
+        VkClearColorValue cv{};
+        if (!ps4vkclear::ClearColorFor(colors[i]->fmt, c.clear_word0, c.clear_word1, &cv)) {
+            if (c.clear_word0 || c.clear_word1) {
+                static int warned;
+                if (warned++ < 4) DLOG("fast clear of target 0x%llx: no clear colour decoding for VkFormat %d\n",
+                                       (unsigned long long)c.address, (int)colors[i]->fmt);
+                continue;
+            }
+        }
+        EndPass(cmd);
+        const VkImageSubresourceRange rg{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, colors[i]->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg);
+        Barrier(cmd);
+        D.meta_taken++;
+        static int logged_take;
+        if (logged_take++ < 12)
+            DLOG("fast clear taken: target 0x%llx (VkFormat %d) cleared to words 0x%08x 0x%08x\n", (unsigned long long)c.address,
+                 (int)colors[i]->fmt, c.clear_word0, c.clear_word1);
+    }
     // ---- render pass
     std::string pkey;
     for (uint32_t i = 0; i < 8; ++i) Put(pkey, colors[i]);
@@ -2278,6 +2328,8 @@ void PrintDrawStats() {
         }
     fprintf(stderr, "%s; unimplemented work skipped so far: %llu\n", any ? "" : " none",
             (unsigned long long)g_vk_skipped_work.load());
+    DLOG("  fast clears: %llu guest fills seen, %llu armed a CMASK, %llu targets cleared\n", (unsigned long long)D.meta_fills,
+         (unsigned long long)D.meta_armed, (unsigned long long)D.meta_taken);
     DLOG("  compute dispatches run: %llu, words written back to guest memory: %llu\n", (unsigned long long)D.compute_runs,
          (unsigned long long)D.compute_words_back);
     DLOG("  render passes begun: %llu after another target set, %llu with none open (%llu ended by sampling a target written in the pass)\n",
