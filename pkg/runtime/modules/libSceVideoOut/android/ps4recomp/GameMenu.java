@@ -175,7 +175,7 @@ final class GameMenu {
                 Ps4Ui.nativeSetSettings(bits[0]);
             }
         }));
-        add(box, toggle(a, "PS4 Pro mode (applies after restarting the game)", (bits[0] & 2) != 0,
+        add(box, toggle(a, "PS4 Pro mode", (bits[0] & 2) != 0,
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
                     public void onCheckedChanged(CompoundButton b, boolean on) {
@@ -183,6 +183,12 @@ final class GameMenu {
                         Ps4Ui.nativeSetSettings(bits[0]);
                     }
                 }));
+        // the explanation is its own line: in the switch's label it pushed the switch out of view
+        TextView proNote = new TextView(a);
+        proNote.setText("Applies after the game is restarted.");
+        proNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        proNote.setAlpha(0.7f);
+        add(box, proNote);
 
         ScrollView scroll = new ScrollView(a);
         scroll.addView(box);
