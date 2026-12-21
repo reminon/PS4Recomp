@@ -166,7 +166,7 @@ struct DrawState {
     // Fast clear (CMASK): the guest clears a colour target by filling its CMASK memory; the clear is taken by the next
     // draw into the target (as ps4_gnm_draw.mm does), which clears the image to CB_COLOR*_CLEAR_WORD first.
     std::unordered_map<uint64_t, bool> meta; // CMASK address of a target drawn into -> a clear is pending
-    uint64_t meta_fills = 0, meta_armed = 0, meta_taken = 0;
+    uint64_t meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0;
     bool pass_open = false;
     VkCommandBuffer pass_cmd = VK_NULL_HANDLE;
     std::string pass_key;
@@ -1844,16 +1844,25 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     VkCommandBuffer cmd = Cmd();
     if (!cmd) return true;
 
-    // ---- RectList: only the depth/stencil clear a title does with one is handled
-    if (rs.raster.prim == P::RectList) {
-        if (depth && (rs.depth.depth_clear_enable || rs.depth.stencil_clear_enable)) {
+    // ---- Depth/stencil clear: DB_RENDER_CONTROL's clear bits turn a draw into a clear of the depth buffer, whatever the
+    // primitive (a title clears with a RectList or with its first ordinary draw of the pass). The aspect whose bit is set is
+    // cleared to DB_DEPTH_CLEAR / DB_STENCIL_CLEAR; an ordinary draw then goes on with depth writes off (the guest decode
+    // already clears depth_write for it), as on the Mac backend.
+    if (depth) {
+        VkImageAspectFlags clear_aspects = 0;
+        if (rs.depth.depth_clear_enable && (rs.raster.prim == P::RectList || rs.ds.depth_test)) clear_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (rs.depth.stencil_clear_enable && HasStencil(depth->fmt)) clear_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (clear_aspects) {
             EndPass(cmd);
-            const VkImageSubresourceRange rg{AspectOf(depth->fmt), 0, 1, 0, 1};
+            const VkImageSubresourceRange rg{clear_aspects & AspectOf(depth->fmt), 0, 1, 0, 1};
             VkClearDepthStencilValue z{rs.depth.depth_clear, rs.depth.stencil_clear};
             vkCmdClearDepthStencilImage(cmd, depth->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
             Barrier(cmd);
-            return true;
+            D.depth_clears++;
         }
+    }
+    if (rs.raster.prim == P::RectList) {
+        if (depth && (rs.depth.depth_clear_enable || rs.depth.stencil_clear_enable)) return true;
         NoteSkip(kSkipRect, "RectList draw", regs[0x2C0C]);
         return true;
     }
@@ -2593,6 +2602,7 @@ void PrintDrawStats() {
             (unsigned long long)g_vk_skipped_work.load());
     DLOG("  fast clears: %llu guest fills seen, %llu armed a CMASK, %llu targets cleared\n", (unsigned long long)D.meta_fills,
          (unsigned long long)D.meta_armed, (unsigned long long)D.meta_taken);
+    DLOG("  depth/stencil clears by DB_RENDER_CONTROL: %llu\n", (unsigned long long)D.depth_clears);
     DLOG("  compute dispatches run: %llu, words written back to guest memory: %llu\n", (unsigned long long)D.compute_runs,
          (unsigned long long)D.compute_words_back);
     DLOG("  render passes begun: %llu after another target set, %llu with none open (%llu ended by sampling a target written in the pass)\n",
