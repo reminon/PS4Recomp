@@ -32,6 +32,8 @@ int ps4_android_load_exec(const char *path);
 // The on-screen controls' pad state (button bits as in ps4_pad_android.c, sticks -1..1 with y up,
 // triggers 0..1). Defined by the pad module.
 void ps4_pad_android_virtual(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
+// The phone's gyroscope (rad/s) and accelerometer (g) in pad axes, as Motion.java sends them. Defined by the pad module.
+void ps4_pad_android_motion(float wx, float wy, float wz, float ax, float ay, float az);
 // Hides the system bars (navigation and status) over the game window; called again on every focus gain.
 void ps4_android_immersive(void);
 

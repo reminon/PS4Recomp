@@ -47,6 +47,9 @@ public final class Ps4Ui {
     // The on-screen controls' state (button bits of TouchControls, sticks -1..1 with y up, triggers 0..1).
     static native void nativePad(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
 
+    // The phone's gyroscope (rad/s) and accelerometer (g), in pad axes (Motion.java).
+    static native void nativeMotion(float wx, float wy, float wz, float ax, float ay, float az);
+
     // The settings menu's game settings: bit 1 controller vibration, bit 2 PS4 Pro mode.
     static native int nativeSettings();
 
@@ -322,6 +325,7 @@ public final class Ps4Ui {
             @Override
             public void run() {
                 TouchControls.install(a);
+                Motion.start(a);
             }
         });
     }

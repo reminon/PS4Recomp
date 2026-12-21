@@ -140,6 +140,11 @@ static void JNICALL native_pad(JNIEnv *env, jclass cls, jint buttons, jfloat lx,
     (void)cls;
     ps4_pad_android_virtual(buttons, lx, ly, rx, ry, l2, r2);
 }
+static void JNICALL native_motion(JNIEnv *env, jclass cls, jfloat wx, jfloat wy, jfloat wz, jfloat ax, jfloat ay, jfloat az) {
+    (void)env;
+    (void)cls;
+    ps4_pad_android_motion(wx, wy, wz, ax, ay, az);
+}
 static jint JNICALL native_settings(JNIEnv *env, jclass cls) {
     (void)env;
     (void)cls;
@@ -183,10 +188,11 @@ static void init_once(void) {
         {"nativeButton", "(IIII)V", (void *)native_button},
         {"nativeText", "(IILjava/lang/String;I)V", (void *)native_text},
         {"nativePad", "(IFFFFFF)V", (void *)native_pad},
+        {"nativeMotion", "(FFFFFF)V", (void *)native_motion},
         {"nativeSettings", "()I", (void *)native_settings},
         {"nativeSetSettings", "(I)Z", (void *)native_set_settings},
     };
-    if ((*env)->RegisterNatives(env, g_ui.cls, natives, 5) != JNI_OK) {
+    if ((*env)->RegisterNatives(env, g_ui.cls, natives, 6) != JNI_OK) {
         clear_exception(env);
         LOGE("Ps4Ui natives cannot be registered");
         return;

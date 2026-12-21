@@ -213,6 +213,22 @@ enum {
     VB_LEFT = 1 << 12, VB_RIGHT = 1 << 13, VB_L2 = 1 << 14, VB_R2 = 1 << 15,
 };
 
+// The phone's own gyroscope and accelerometer (Motion.java), already in pad axes: rad/s and g. Used as the
+// pad's motion while samples keep arriving (they stop when the player turns motion controls off).
+static struct {
+    PadVec rate, accel;
+    uint64_t us;
+} g_phone_motion;
+#define PHONE_MOTION_FRESH_US 250000ull
+
+void ps4_pad_android_motion(float wx, float wy, float wz, float ax, float ay, float az) {
+    pthread_mutex_lock(&g_pad_mutex);
+    g_phone_motion.rate = (PadVec){wx, wy, wz};
+    g_phone_motion.accel = (PadVec){ax, ay, az};
+    g_phone_motion.us = now_us();
+    pthread_mutex_unlock(&g_pad_mutex);
+}
+
 void ps4_pad_android_virtual(int buttons, float lx, float ly, float rx, float ry, float l2, float r2) {
     pthread_mutex_lock(&g_pad_mutex);
     PadDevice *d = device_for(VIRTUAL_DEVICE_ID);
@@ -389,6 +405,11 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
 
     const uint64_t t = now_us();
     PadMotionSample motion = rest_sample();
+    if (g_phone_motion.us && t - g_phone_motion.us < PHONE_MOTION_FRESH_US) {
+        motion.device = 1;
+        motion.rate = g_phone_motion.rate;
+        motion.accel = g_phone_motion.accel;
+    }
     PadMotionOut mo;
     pad_motion_update(&slot->motion, &motion, t, &mo);
     data->quat = (vec_float4){mo.quat[0], mo.quat[1], mo.quat[2], mo.quat[3]};

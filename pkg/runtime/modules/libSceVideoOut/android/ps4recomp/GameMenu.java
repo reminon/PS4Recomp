@@ -189,6 +189,16 @@ final class GameMenu {
         proNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         proNote.setAlpha(0.7f);
         add(box, proNote);
+        if (Motion.available()) {
+            final Activity act = a;
+            add(box, toggle(a, "Motion controls (phone gyroscope)", Motion.enabled(a),
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(CompoundButton b, boolean on) {
+                            Motion.setEnabled(act, on);
+                        }
+                    }));
+        }
 
         ScrollView scroll = new ScrollView(a);
         scroll.addView(box);
