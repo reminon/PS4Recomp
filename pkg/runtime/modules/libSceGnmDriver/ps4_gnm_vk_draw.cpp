@@ -2154,6 +2154,112 @@ ps4gnm::RowFmt RowFmtOf(VkFormat f, bool* srgb) {
 Chunk g_readback;
 } // namespace
 
+// Debug: PS4_VK_DUMP_FRAME=<n> in env.txt writes every colour target the renderer knows, at the n-th presented frame, to
+// PS4_VK_DUMP_DIR (default /sdcard/PS4Recomp) as a quarter-size PPM, and logs each target's per-channel minimum, maximum and
+// mean (the values as the format stores them, so floats above 1 show). It is how an intermediate pass that goes wrong is found.
+void DumpTargets() {
+    struct One {
+        Target* t;
+        VkBuffer buf;
+        VkDeviceSize off;
+        uint8_t* host;
+        uint32_t bpp;
+    };
+    std::vector<One> list;
+    VkCommandBuffer cmd = Cmd();
+    EndPass(cmd);
+    Barrier(cmd);
+    for (auto& kv : D.colors) {
+        Target* t = kv.second.get();
+        uint32_t bpp = 0;
+        switch (t->fmt) {
+        case VK_FORMAT_R8_UNORM: bpp = 1; break;
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R16G16_SFLOAT: bpp = 4; break;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: bpp = 8; break;
+        case VK_FORMAT_R16_SFLOAT: bpp = 2; break;
+        default: break;
+        }
+        if (!bpp || t->samples != 1 || t->depth) {
+            DLOG("dump: target 0x%llx %ux%u VkFormat %d not dumped\n", (unsigned long long)kv.first, t->w, t->h, (int)t->fmt);
+            continue;
+        }
+        One o{t, VK_NULL_HANDLE, 0, nullptr, bpp};
+        if (!ArenaAlloc((VkDeviceSize)t->w * t->h * bpp, &o.buf, &o.off, &o.host)) {
+            DLOG("dump: no arena space for target 0x%llx %ux%u\n", (unsigned long long)kv.first, t->w, t->h);
+            continue;
+        }
+        VkBufferImageCopy rg{};
+        rg.bufferOffset = o.off;
+        rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rg.imageExtent = {t->w, t->h, 1};
+        vkCmdCopyImageToBuffer(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, o.buf, 1, &rg);
+        list.push_back(o);
+    }
+    Barrier(cmd);
+    ps4draw::Flush(true);
+    const char* dir = getenv("PS4_VK_DUMP_DIR");
+    for (const One& o : list) {
+        const Target* t = o.t;
+        double mn[4] = {1e30, 1e30, 1e30, 1e30}, mx[4] = {-1e30, -1e30, -1e30, -1e30}, sum[4] = {};
+        const uint32_t nch = o.bpp == 1 || o.bpp == 2 ? 1 : (o.bpp == 4 && (t->fmt == VK_FORMAT_R16G16_SFLOAT)) ? 2 : 4;
+        const uint32_t qw = std::max(1u, t->w / 4), qh = std::max(1u, t->h / 4);
+        std::vector<uint8_t> img((size_t)qw * qh * 3);
+        auto texel = [&](uint32_t x, uint32_t y, float* v) {
+            const uint8_t* p = o.host + ((size_t)y * t->w + x) * o.bpp;
+            v[0] = v[1] = v[2] = 0;
+            v[3] = 1;
+            switch (t->fmt) {
+            case VK_FORMAT_R8_UNORM: v[0] = p[0] / 255.f; break;
+            case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+                for (int i = 0; i < 4; ++i) v[i] = p[i] / 255.f;
+                break;
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+                v[0] = p[2] / 255.f; v[1] = p[1] / 255.f; v[2] = p[0] / 255.f; v[3] = p[3] / 255.f;
+                break;
+            case VK_FORMAT_R16_SFLOAT: v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); break;
+            case VK_FORMAT_R16G16_SFLOAT:
+                v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); v[1] = ps4vkclear::Half(p[2] | (p[3] << 8));
+                break;
+            default:
+                for (int i = 0; i < 4; ++i) v[i] = ps4vkclear::Half(p[2 * i] | (p[2 * i + 1] << 8));
+                break;
+            }
+        };
+        for (uint32_t y = 0; y < t->h; y += 4)
+            for (uint32_t x = 0; x < t->w; x += 4) {
+                float v[4];
+                texel(x, y, v);
+                for (uint32_t c = 0; c < nch; ++c) {
+                    mn[c] = std::min<double>(mn[c], v[c]);
+                    mx[c] = std::max<double>(mx[c], v[c]);
+                    sum[c] += v[c];
+                }
+                const uint32_t qx = x / 4, qy = y / 4;
+                if (qx < qw && qy < qh)
+                    for (int c = 0; c < 3; ++c) {
+                        const float f = nch == 1 ? v[0] : v[c];
+                        img[((size_t)qy * qw + qx) * 3 + c] = (uint8_t)(std::min(1.f, std::max(0.f, f)) * 255.f + 0.5f);
+                    }
+            }
+        const double n = (double)((t->w + 3) / 4) * ((t->h + 3) / 4);
+        DLOG("dump: target 0x%llx %ux%u VkFormat %d: min %.3g %.3g %.3g %.3g  max %.3g %.3g %.3g %.3g  mean %.3g %.3g %.3g %.3g\n",
+             (unsigned long long)t->addr, t->w, t->h, (int)t->fmt, mn[0], nch > 1 ? mn[1] : 0, nch > 2 ? mn[2] : 0, nch > 3 ? mn[3] : 0,
+             mx[0], nch > 1 ? mx[1] : 0, nch > 2 ? mx[2] : 0, nch > 3 ? mx[3] : 0, sum[0] / n, nch > 1 ? sum[1] / n : 0,
+             nch > 2 ? sum[2] / n : 0, nch > 3 ? sum[3] / n : 0);
+        char path[512];
+        snprintf(path, sizeof path, "%s/dump_f%llu_%llx_%ux%u_fmt%d.ppm", dir ? dir : "/sdcard/PS4Recomp", (unsigned long long)D.presented,
+                 (unsigned long long)t->addr, t->w, t->h, (int)t->fmt);
+        if (FILE* f = fopen(path, "wb")) {
+            fprintf(f, "P6\n%u %u\n255\n", qw, qh);
+            fwrite(img.data(), 1, img.size(), f);
+            fclose(f);
+        } else {
+            DLOG("dump: cannot write %s\n", path);
+        }
+    }
+}
+
 bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch, uint32_t tiling_mode,
                  uint32_t pixel_format, std::function<void()> on_done) {
     (void)ctx;
@@ -2161,6 +2267,8 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     (void)tiling_mode;
     if (!D.ok) return false;
     ++D.presented;
+    static const long dump_frame = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
+    if (dump_frame > 0 && (long)D.presented == dump_frame) DumpTargets();
     Target* t = FindColorTarget(addr);
     static int logged;
     if (logged++ < 6) {
