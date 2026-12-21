@@ -487,6 +487,8 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
 }
 
 void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect, const char* name, int queue) {
+    // The graphics queue's dispatches that the draw path can run are run; the rest is skipped and said so.
+    if (R.enabled.load(std::memory_order_acquire) && indirect == 0 && queue == 0 && regs && vkr::DispatchImpl(ctx, regs, x, y, z)) return;
     static std::atomic<bool> logged{false};
     NoteSkipOnce(logged, "Dispatch");
     // Which compute programs the game runs, so that the ones that matter can be implemented: each distinct program

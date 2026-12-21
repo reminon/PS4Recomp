@@ -31,6 +31,7 @@ void OnBeforeSubmit(VkCommandBuffer cmd);
 // ps4_gnm_vk_draw.cpp
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args);
 void DescribeDispatch(GuestContext* ctx, const uint32_t* regs);
+bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z);
 bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                  uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done);
 void ShutdownDraw();

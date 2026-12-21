@@ -132,6 +132,7 @@ struct Target {
     uint32_t samples = 1;
     uint64_t addr = 0;
     bool depth = false;
+    bool storage = false; // also a storage image (a compute shader writes it)
     uint64_t last_use = 0;
     std::map<uint64_t, VkImageView> sampled_views;
 };
@@ -522,7 +523,9 @@ Shader* MakeShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64_t
             mi.pCode = w.data();
             if (vkCreateShaderModule(D.vk->device, &mi, nullptr, &s->mod) != VK_SUCCESS)
                 s->why = "vkCreateShaderModule failed";
-            else if (!BuildStageLayout(*s, hw == GCN_HW_PS ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT))
+            else if (!BuildStageLayout(*s, hw == GCN_HW_PS   ? VK_SHADER_STAGE_FRAGMENT_BIT
+                                         : hw == GCN_HW_CS ? VK_SHADER_STAGE_COMPUTE_BIT
+                                                           : VK_SHADER_STAGE_VERTEX_BIT))
                 s->why = "descriptor set layout failed";
             else
                 s->usable = true;
@@ -965,8 +968,9 @@ VkSampler GetSampler(const uint32_t ss[4], bool have, bool depth) {
 // ---- Render targets --------------------------------------------------------------------------------------
 
 Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, uint64_t addr, VkFormat fmt, uint32_t w, uint32_t h,
-                  bool depth, uint32_t samples = 1) {
+                  bool depth, uint32_t samples = 1, bool storage = false) {
     if (!w || !h || fmt == VK_FORMAT_UNDEFINED) return nullptr;
+    if (storage && (depth || !FormatOk(fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))) return nullptr;
     {
         // the sample count the device can do for this kind of attachment (and sample from a shader)
         const VkSampleCountFlags ok = (depth ? D.vk->props.limits.framebufferDepthSampleCounts
@@ -981,7 +985,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
         }
     }
     auto& slot = map[addr];
-    if (slot && (slot->fmt != fmt || slot->w != w || slot->h != h || slot->samples != samples)) {
+    if (slot && (slot->fmt != fmt || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage))) {
         Target* old = slot.release();
         if (D.pass_open) EndPass(Cmd());
         for (auto& c : D.pass_colors) if (c == old) c = nullptr;
@@ -996,7 +1000,8 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     }
     if (slot) return slot.get();
     const VkImageUsageFlags use = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
-                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                  (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     auto t = std::make_unique<Target>();
     if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, 0, &t->img, &t->mem, samples)) {
         map.erase(addr);
@@ -1008,6 +1013,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     t->samples = samples;
     t->addr = addr;
     t->depth = depth;
+    t->storage = storage;
     t->view = MakeView(t->img, fmt, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, {}, AspectOf(fmt));
     VkCommandBuffer cmd = Cmd();
     EndPass(cmd);
@@ -1258,7 +1264,7 @@ gcn_push_data MakePush(const uint32_t* regs) {
 }
 
 // Writes the descriptor set of one stage. false: the draw cannot be made (reason noted).
-bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut* out) {
+bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut* out, bool compute = false) {
     std::vector<uint32_t> flat(std::max<uint32_t>(s->info.flatbuf_size_dw, 16));
     {
         ProfScope prof(kProfFlat);
@@ -1337,7 +1343,7 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
     }
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
         const gcn_image_binding& b = s->imgs[i];
-        if (b.is_storage) {
+        if (b.is_storage && !compute) {
             NoteSkip(kSkipStorage, "storage image", s->code_addr);
             return false;
         }
@@ -1345,6 +1351,32 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
         VkImageView v;
         bool tgt = false;
         Target* which = nullptr;
+        if (b.is_storage) {
+            // A compute shader's output image: a render-target-like image at the T#'s address, so that the draws
+            // that sample that address read what the shader wrote.
+            ImageDesc img;
+            if (b.num_bindings > 1 || !gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), ts) || !ps4gnm::DecodeImage(ts, 8, &img) ||
+                !img.valid || img.address == 0 || img.type != ps4gnm::ImageType::Color2D || img.num_samples != 1) {
+                NoteSkip(kSkipStorage, "storage image kind", s->code_addr);
+                return false;
+            }
+            Target* t = GetTarget(D.colors, img.address, VkFromMtlPixelFormat(img.pixel.mtl_format), img.width, img.height, false, 1, true);
+            if (!t) {
+                NoteSkip(kSkipStorage, "storage image target", s->code_addr);
+                return false;
+            }
+            t->last_use = D.tick;
+            const size_t first = iinfo.size();
+            iinfo.push_back({VK_NULL_HANDLE, t->view, VK_IMAGE_LAYOUT_GENERAL});
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = out->set;
+            w.dstBinding = b.spirv_binding;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &iinfo[first];
+            writes.push_back(w);
+            continue;
+        }
         if (gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), ts))
             {
                 ProfScope prof(kProfSampled);
@@ -1472,6 +1504,57 @@ void DescribeDispatch(GuestContext* ctx, const uint32_t* regs) {
     for (const auto& i : sh->imgs)
         DLOG("  image binding %u view type %u storage %d depth %d atomic %d\n", i.spirv_binding, i.view_type, (int)i.is_storage, (int)i.is_depth,
              (int)i.is_atomic);
+}
+
+VkPipeline GetComputePipeline(Shader* cs, VkPipelineLayout layout) {
+    static std::unordered_map<Shader*, VkPipeline> cache;
+    auto it = cache.find(cs);
+    if (it != cache.end()) return it->second;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = cs->mod;
+    ci.stage.pName = cs->entry.c_str();
+    ci.layout = layout;
+    VkPipeline p = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(D.vk->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    cache[cs] = p;
+    return p;
+}
+
+// A compute dispatch of the graphics queue: reads sampled images and constant buffers, writes a storage image
+// (which the draws after it sample). false: not implemented for this program (the caller notes the skip).
+bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z) {
+    if (!SetupDraw(ctx) || !x || !y || !z) return false;
+    gcn_runtime_info rt{};
+    uint64_t addr = 0;
+    uint32_t ud[16] = {};
+    if (!gcn_runtime_info_from_regs(regs, 0x10000, GCN_HW_CS, GCN_SW_COMPUTE, &D.profile, &rt) ||
+        !gcn_stage_from_regs(regs, 0x10000, GCN_HW_CS, &addr, ud))
+        return false;
+    Shader* cs = GetShader(GCN_HW_CS, GCN_SW_COMPUTE, rt, addr, ud);
+    if (!cs || !cs->usable) return false;
+    // What this path does not do yet: buffers the shader writes, LDS spilled to a buffer, loads and stores through
+    // addresses it computes (all would need the results copied back to guest memory).
+    if (cs->info.uses_guest_memory) return false;
+    for (const auto& b : cs->bufs)
+        if (b.is_written || b.type == GCN_BUFFER_SHARED_MEMORY || b.type == GCN_BUFFER_FAULT_BUFFER) return false;
+    D.tick = D.draws;
+    StageOut so;
+    if (!BindStage(cs, ud, regs, &so, true)) return false;
+    VkCommandBuffer cmd = Cmd();
+    EndPass(cmd);
+    VkPipelineLayout layout = GetPipelineLayout(cs->dsl, EmptyLayout());
+    VkPipeline pipe = layout ? GetComputePipeline(cs, layout) : VK_NULL_HANDLE;
+    if (!pipe) return false;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &so.set, 0, nullptr);
+    vkCmdDispatch(cmd, x, y, z);
+    Barrier(cmd);
+    D.written_since_barrier = false;
+    static int logged;
+    if (logged++ < 4) DLOG("compute program 0x%llx dispatched %ux%ux%u groups\n", (unsigned long long)addr, x, y, z);
+    return true;
 }
 
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
