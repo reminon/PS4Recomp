@@ -349,6 +349,7 @@ bool ArenaAlloc(VkDeviceSize n, VkBuffer* buf, VkDeviceSize* off, uint8_t** ptr)
 struct Slice {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceSize off = 0, size = 0;
+    uint8_t* host = nullptr; // the slice's bytes on the CPU side
 };
 
 // Copies guest [addr, addr + n) (clamped to guest memory, zero padded to `pad`) into the arena.
@@ -358,6 +359,7 @@ bool CopyGuest(uint64_t addr, uint64_t n, uint64_t pad, Slice* out) {
     uint8_t* p;
     const uint64_t total = std::max(n, pad);
     if (!ArenaAlloc(total, &out->buf, &out->off, &p)) return false;
+    out->host = p;
     uint64_t have = 0;
     if (D.g && addr < D.g->mem_size) have = std::min<uint64_t>(n, D.g->mem_size - addr);
     if (have) memcpy(p, D.g->mem_base + addr, (size_t)have);
@@ -1272,7 +1274,16 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
 
 constexpr uint32_t kMaxSampledTargets = 16;
 
+// A guest buffer a compute shader writes: the shader works on a copy, and what it changed goes back to guest memory.
+struct WriteBack {
+    uint64_t guest = 0;
+    uint64_t bytes = 0;
+    uint8_t* host = nullptr;
+    std::vector<uint8_t> before;
+};
+
 struct StageOut {
+    std::vector<WriteBack> write_back;
     VkDescriptorSet set = VK_NULL_HANDLE;
     bool samples_target = false;
     Target* sampled[kMaxSampledTargets] = {}; // the render targets this stage samples
@@ -1344,10 +1355,18 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
             if (valid && ps4gnm::DecodeBuffer(v, &bd) && bd.valid && bd.size) {
                 size_bytes = bd.size;
                 ok = CopyGuest(bd.address, bd.size, 16, &sl);
+                if (ok && b.is_written && compute && D.g && bd.address < D.g->mem_size) {
+                    WriteBack wb;
+                    wb.guest = bd.address;
+                    wb.bytes = std::min<uint64_t>({(uint64_t)bd.size, (uint64_t)kMaxBufferCopy, D.g->mem_size - bd.address});
+                    wb.host = sl.host;
+                    wb.before.assign(sl.host, sl.host + wb.bytes);
+                    out->write_back.push_back(std::move(wb));
+                }
             } else {
                 ok = CopyBytes(nullptr == nullptr ? (const void*)"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" : nullptr, 16, &sl);
             }
-            if (b.is_written) NoteSkip(kSkipStorage, "buffer write ignored (draw continues)", s->code_addr), D.skipped[kSkipStorage]--;
+            if (b.is_written && !compute) NoteSkip(kSkipStorage, "buffer write ignored (draw continues)", s->code_addr), D.skipped[kSkipStorage]--;
             break;
         }
         case GCN_BUFFER_CLIP_PLANES: {
@@ -1565,11 +1584,10 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         return false;
     Shader* cs = GetShader(GCN_HW_CS, GCN_SW_COMPUTE, rt, addr, ud);
     if (!cs || !cs->usable) return false;
-    // What this path does not do yet: buffers the shader writes, LDS spilled to a buffer, loads and stores through
-    // addresses it computes (all would need the results copied back to guest memory).
+    // What this path does not do yet: LDS spilled to a buffer, loads and stores through addresses the shader computes.
     if (cs->info.uses_guest_memory) return false;
     for (const auto& b : cs->bufs)
-        if (b.is_written || b.type == GCN_BUFFER_SHARED_MEMORY || b.type == GCN_BUFFER_FAULT_BUFFER) return false;
+        if (b.type == GCN_BUFFER_SHARED_MEMORY || b.type == GCN_BUFFER_FAULT_BUFFER) return false;
     D.tick = D.draws;
     StageOut so;
     if (!BindStage(cs, ud, regs, &so, true)) return false;
@@ -1583,6 +1601,29 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     vkCmdDispatch(cmd, x, y, z);
     Barrier(cmd);
     D.written_since_barrier = false;
+    if (!so.write_back.empty()) {
+        // The guest reads what the shader wrote (the draws copy their buffers from guest memory as they are
+        // recorded), so the work runs to its end now and the words that changed go back.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        ps4draw::Flush(true);
+        uint64_t changed = 0;
+        for (const WriteBack& wb : so.write_back) {
+            uint8_t* dst = D.g->mem_base + wb.guest;
+            for (uint64_t o = 0; o + 4 <= wb.bytes; o += 4) {
+                if (memcmp(wb.host + o, wb.before.data() + o, 4) != 0) {
+                    memcpy(dst + o, wb.host + o, 4);
+                    ++changed;
+                }
+            }
+        }
+        static int logged_wb;
+        if (logged_wb++ < 6)
+            DLOG("compute program 0x%llx: %llu words written back to %zu guest buffers\n", (unsigned long long)addr, (unsigned long long)changed,
+                 so.write_back.size());
+    }
     static int logged;
     if (logged++ < 4) DLOG("compute program 0x%llx dispatched %ux%ux%u groups\n", (unsigned long long)addr, x, y, z);
     return true;
