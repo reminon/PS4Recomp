@@ -721,7 +721,7 @@ Target* FindColorTarget(uint64_t addr) {
 }
 
 // The image view a T# of the draw samples, or null. `view_type` is the type the shader was built for.
-VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target) {
+VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which = nullptr) {
     const VkImageViewType vt = ViewTypeOf(b.view_type, b.is_array);
     *uses_target = false;
     ImageDesc img;
@@ -769,6 +769,7 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
             if (it != t->sampled_views.end() && it->second) {
                 t->last_use = D.tick;
                 *uses_target = true;
+                if (which) *which = t;
                 return it->second;
             }
         }
@@ -1232,9 +1233,13 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
 
 // ---- Binding a stage's resources -------------------------------------------------------------------------------
 
+constexpr uint32_t kMaxSampledTargets = 16;
+
 struct StageOut {
     VkDescriptorSet set = VK_NULL_HANDLE;
     bool samples_target = false;
+    Target* sampled[kMaxSampledTargets] = {}; // the render targets this stage samples
+    uint32_t n_sampled = 0;
 };
 
 gcn_push_data MakePush(const uint32_t* regs) {
@@ -1339,10 +1344,11 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
         uint32_t ts[8] = {};
         VkImageView v;
         bool tgt = false;
+        Target* which = nullptr;
         if (gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), ts))
             {
                 ProfScope prof(kProfSampled);
-                v = SampledView(b, ts, &tgt);
+                v = SampledView(b, ts, &tgt, &which);
             }
         else
             v = DummyView(ViewTypeOf(b.view_type, b.is_array));
@@ -1351,6 +1357,7 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
             return false;
         }
         out->samples_target |= tgt;
+        if (tgt && which && out->n_sampled < kMaxSampledTargets) out->sampled[out->n_sampled++] = which;
         const uint32_t n = std::max(1u, b.num_bindings);
         const size_t first = iinfo.size();
         for (uint32_t k = 0; k < n; ++k) iinfo.push_back({VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
@@ -1731,9 +1738,19 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         if (ps && !BindStage(ps, ps_ud, regs, &pso)) return true;
     }
     lap.skip();
-    if (vso.samples_target || pso.samples_target) {
-        if (D.written_since_barrier) {
-            if (D.pass_open) D.pass_feedback_ends++;
+    // A pass has to end only when the draw samples one of the targets it renders into: what was written by earlier
+    // passes was made visible by the barrier that ended them, and a target the open pass does not write is not
+    // being written now.
+    if (D.pass_open && (vso.samples_target || pso.samples_target)) {
+        bool own = false;
+        for (const StageOut* so : {&vso, &pso})
+            for (uint32_t k = 0; k < so->n_sampled; ++k) {
+                if (so->sampled[k] == depth) own = true;
+                for (uint32_t i = 0; i < 8; ++i)
+                    if (colors[i] && so->sampled[k] == colors[i]) own = true;
+            }
+        if (own && D.written_since_barrier) {
+            D.pass_feedback_ends++;
             EndPass(cmd);
             D.written_since_barrier = false;
         }
