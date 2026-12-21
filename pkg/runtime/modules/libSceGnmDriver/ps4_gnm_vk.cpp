@@ -486,7 +486,7 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     return vkr::DrawImpl(ctx, regs, args);
 }
 
-void Dispatch(GuestContext*, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect, const char* name, int queue) {
+void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect, const char* name, int queue) {
     static std::atomic<bool> logged{false};
     NoteSkipOnce(logged, "Dispatch");
     // Which compute programs the game runs, so that the ones that matter can be implemented: each distinct program
@@ -501,6 +501,7 @@ void Dispatch(GuestContext*, const uint32_t* regs, uint32_t x, uint32_t y, uint3
             if (seen[i] == pgm) known = true;
         if (!known && nseen.load() < 16) {
             seen[nseen.load()] = pgm;
+            vkr::DescribeDispatch(ctx, regs);
             nseen.fetch_add(1);
             VKLOG("skipped dispatch: program 0x%llx queue %s%s groups %ux%ux%u (indirect 0x%llx) threads %ux%ux%u\n", (unsigned long long)pgm,
                   name ? name : "?", queue == 1 ? " (compute ring)" : "", x, y, z, (unsigned long long)indirect, regs[0x2e07] & 0xffff,

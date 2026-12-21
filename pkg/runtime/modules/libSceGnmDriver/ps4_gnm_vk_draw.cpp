@@ -1446,6 +1446,34 @@ void OnBeforeSubmit(VkCommandBuffer cmd) {
     }
 }
 
+// Translates the compute program of a dispatch that is being skipped and logs what it reads and writes, so that
+// the compute passes that matter can be implemented in the order they matter.
+void DescribeDispatch(GuestContext* ctx, const uint32_t* regs) {
+    if (!SetupDraw(ctx)) return;
+    gcn_runtime_info rt{};
+    uint64_t addr = 0;
+    uint32_t ud[16] = {};
+    if (!gcn_runtime_info_from_regs(regs, 0x10000, GCN_HW_CS, GCN_SW_COMPUTE, &D.profile, &rt) ||
+        !gcn_stage_from_regs(regs, 0x10000, GCN_HW_CS, &addr, ud)) {
+        DLOG("compute program: registers not readable\n");
+        return;
+    }
+    Shader* sh = GetShader(GCN_HW_CS, GCN_SW_COMPUTE, rt, addr, ud);
+    if (!sh) {
+        DLOG("compute program 0x%llx did not translate\n", (unsigned long long)addr);
+        return;
+    }
+    DLOG("compute program 0x%llx: group %ux%ux%u, LDS %u bytes, %zu buffers, %zu images, %zu samplers, user data %08x %08x %08x %08x, %s%s\n",
+         (unsigned long long)addr, rt.cs.workgroup_size[0], rt.cs.workgroup_size[1], rt.cs.workgroup_size[2], rt.cs.shared_memory_size,
+         sh->bufs.size(), sh->imgs.size(), sh->smps.size(), ud[0], ud[1], ud[2], ud[3], sh->usable ? "translated" : "not usable: ", sh->usable ? "" : sh->why);
+    for (const auto& b : sh->bufs)
+        DLOG("  buffer slot %u type %u read %d written %d formatted %d\n", b.buffer_slot, b.type, (int)b.is_read, (int)b.is_written,
+             (int)b.is_formatted);
+    for (const auto& i : sh->imgs)
+        DLOG("  image binding %u view type %u storage %d depth %d atomic %d\n", i.spirv_binding, i.view_type, (int)i.is_storage, (int)i.is_depth,
+             (int)i.is_atomic);
+}
+
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     ProfScope prof_draw(kProfDraw);
     Lap lap;
