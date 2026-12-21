@@ -186,11 +186,30 @@ int32_t sceSystemServiceReportAbnormalTermination(int32_t reason, void *data) {
     return 0;
 }
 
+#if defined(__ANDROID__)
+int ps4_android_load_exec(const char *path); // ps4_android_ui.c
+#endif
+
+// Replaces this application by another executable of the same package (a launcher starting the game).
+// On Android every executable is its own recompiled app that shares this app's game folder: the host
+// starts that app and ends this one. Where a host has no way to start a recompiled executable, the call
+// reports that instead of pretending it worked.
 int32_t sceSystemServiceLoadExec(const char *path, const char *argv[]) {
-    (void)path;
-    (void)argv;
-    fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec called for path: %s\n", path ? path : "(null)");
-    return 0;
+    fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec: %s%s\n", path ? path : "(null)",
+            argv && argv[0] ? " (arguments are not passed on)" : "");
+    if (!path) {
+        return (int32_t)ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
+    }
+#if defined(__ANDROID__)
+    if (ps4_android_load_exec(path) == 0) {
+        return 0;
+    }
+    fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec: no app for %s is installed\n", path);
+    return (int32_t)ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
+#else
+    fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec is not supported on this host\n");
+    return (int32_t)ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
+#endif
 }
 
 int32_t sceSystemServiceDisablePersonalEyeToEyeDistanceSetting(void) {

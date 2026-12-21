@@ -11,7 +11,10 @@
 // The game directory is the one named in /sdcard/PS4Recomp/game.txt when that file exists, else
 // the one named like the app: an app whose package is org.ps4recomp.<name> (one APK per game, see
 // scripts/build-android-apk.sh) uses /sdcard/PS4Recomp/<name>. Only a generic app (package
-// org.ps4recomp.game) takes the first directory (by name) that holds guest_image.bin. The game's files
+// org.ps4recomp.game) takes the first directory (by name) that holds guest_image.bin. A game with
+// several executables (a launcher that starts them with sceSystemServiceLoadExec) has one app per
+// executable, org.ps4recomp.<name>.<executable>: the same folder, with guest_image.<executable>.bin.
+// The game's files
 // and guest_image.bin live there together. Saves and settings go to /sdcard/PS4Recomp/data
 // (PS4RECOMP_DATA_DIR) unless the environment names another place. PS4_LOCALES carries the
 // system language for the settings (ps4_settings_host.c).
@@ -261,9 +264,13 @@ static bool wait_for_storage_access(ANativeActivity *a) {
 
 // ---- Game directory ---------------------------------------------------------------------------
 
+// The guest image of this app. The app of a second executable of the game (org.ps4recomp.<folder>.<exe>)
+// shares the game folder with the first one, so its image is guest_image.<exe>.bin there.
+static char g_image[300] = "guest_image.bin";
+
 static bool has_image(const char *dir) {
-    char p[1100];
-    snprintf(p, sizeof(p), "%s/guest_image.bin", dir);
+    char p[1400];
+    snprintf(p, sizeof(p), "%s/%s", dir, g_image);
     return access(p, R_OK) == 0;
 }
 
@@ -282,8 +289,14 @@ static void package_game_name(char *out, size_t n) {
     proc[got] = '\0';
     if (strncmp(proc, prefix, sizeof(prefix) - 1) != 0) return;
     const char *name = proc + sizeof(prefix) - 1;
-    if (!name[0] || strchr(name, '/') || strchr(name, ':') || strcmp(name, "game") == 0) return;
-    snprintf(out, n, "%s", name);
+    // org.ps4recomp.<folder>[.<executable>]: an app for a second executable of the same game
+    // (started by sceSystemServiceLoadExec) shares the first one's folder.
+    size_t len = strcspn(name, ".:");
+    if (!len || strchr(name, '/') || (len == 4 && strncmp(name, "game", 4) == 0)) return;
+    snprintf(out, n, "%.*s", (int)len, name);
+    if (name[len] == '.' && name[len + 1]) {
+        snprintf(g_image, sizeof g_image, "guest_image.%.*s.bin", (int)strcspn(name + len + 1, ":"), name + len + 1);
+    }
 }
 
 // Writes the game directory to out. False when there is none.
@@ -294,7 +307,9 @@ static bool find_game_dir(char *out, size_t n) {
         if (fgets(choice, sizeof(choice), f)) choice[strcspn(choice, "\r\n")] = '\0';
         fclose(f);
     }
-    if (!choice[0]) package_game_name(choice, sizeof(choice));
+    char from_package[256];
+    package_game_name(from_package, sizeof(from_package)); // also picks this app's image name
+    if (!choice[0]) snprintf(choice, sizeof(choice), "%s", from_package);
     if (choice[0] && !strchr(choice, '/')) {
         snprintf(out, n, "%s/%s", ROOT_DIR, choice);
         if (has_image(out)) return true;
@@ -420,6 +435,7 @@ static void *host_thread(void *arg) {
         return NULL;
     }
     setenv("PS4_APP_DIR", game, 1);
+    setenv("PS4_GUEST_IMAGE", g_image, 1);
     setenv("PS4RECOMP_DATA_DIR", ROOT_DIR "/data", 0);
     mkdir(ROOT_DIR "/data", 0775);
     set_locale_env(a);

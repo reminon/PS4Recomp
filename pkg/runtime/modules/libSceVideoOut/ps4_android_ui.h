@@ -25,6 +25,10 @@ bool ps4_android_controls_start(void);
 // Opens the settings menu. False when there is none (the system then handles the Back key).
 bool ps4_android_menu_open(void);
 bool ps4_android_menu_available(void);
+// sceSystemServiceLoadExec: starts the app that holds the executable `path` (a guest path such as
+// /app0/Journey/journey.elf) and ends this one. 0 when it was started; -1 when there is no such app
+// (the player is told which one to build and install) or no dialog layer.
+int ps4_android_load_exec(const char *path);
 // The on-screen controls' pad state (button bits as in ps4_pad_android.c, sticks -1..1 with y up,
 // triggers 0..1). Defined by the pad module.
 void ps4_pad_android_virtual(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);

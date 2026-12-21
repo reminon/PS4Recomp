@@ -57,7 +57,7 @@ static struct {
     JavaVM *vm;
     jobject activity;
     jclass cls;
-    jmethodID panel, progress, text, set_text, set_caret, dismiss, icon, permission, rumble, immersive, controls, menu;
+    jmethodID panel, progress, text, set_text, set_caret, dismiss, icon, permission, rumble, immersive, controls, menu, load_exec;
     bool ready;
 } g_ui;
 
@@ -226,6 +226,9 @@ static void init_once(void) {
     clear_exception(env);
     g_ui.menu = (*env)->GetStaticMethodID(env, g_ui.cls, "menu", sig);
     clear_exception(env);
+    snprintf(sig, sizeof sig, "(%sLjava/lang/String;)Z", act);
+    g_ui.load_exec = (*env)->GetStaticMethodID(env, g_ui.cls, "loadExec", sig);
+    clear_exception(env);
     g_ui.ready = true;
 }
 
@@ -240,6 +243,16 @@ bool ps4_android_controls_start(void) {
     (*env)->CallStaticVoidMethod(env, g_ui.cls, g_ui.controls, g_ui.activity);
     clear_exception(env);
     return true;
+}
+
+int ps4_android_load_exec(const char *path) {
+    JNIEnv *env = ui_env();
+    if (!env || !g_ui.load_exec || !path) return -1;
+    jstring jp = utf8_string(env, path);
+    if (!jp) return -1;
+    jboolean ok = (*env)->CallStaticBooleanMethod(env, g_ui.cls, g_ui.load_exec, g_ui.activity, jp);
+    (*env)->DeleteLocalRef(env, jp);
+    return clear_exception(env) ? -1 : (ok ? 0 : -1);
 }
 
 bool ps4_android_menu_available(void) {

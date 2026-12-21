@@ -604,6 +604,12 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
   char path[1024] = {0};
   FILE *fp = NULL;
 
+  // A host that keeps several executables' images in one folder names this one (a file name only).
+  const char *image_override = getenv("PS4_GUEST_IMAGE");
+  if (image_override && *image_override && !strchr(image_override, '/')) {
+    image_filename = image_override;
+  }
+
   // 1. Try relative to app_root (e.g. from VFS discovery)
   const char *app_root = ps4_vfs_get_app_root();
   if (app_root && *app_root && image_filename && image_filename[0] != '/') {

@@ -17,14 +17,26 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <out dir> [label]" >&2
+    echo "usage: $0 <out dir> [title [game folder]]" >&2
     exit 2
 fi
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(cd "$1" && pwd)"
 label="${2:-$(basename "$out")}"
-app_id="org.ps4recomp.$(printf '%s' "$label" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_' | sed 's/^[0-9_]*//')"
-if [ "$app_id" = "org.ps4recomp." ]; then app_id="org.ps4recomp.game"; fi
+id_part() { printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_' | sed 's/^[0-9_]*//'; }
+name_part="$(id_part "$label")"
+[ -n "$name_part" ] || name_part="game"
+# A third argument names the game folder (/sdcard/PS4Recomp/<folder>) this app shares with the game's
+# other executables: the application id becomes org.ps4recomp.<folder>.<title>, which is what
+# sceSystemServiceLoadExec looks for ("/app0/Journey/journey.elf" -> <folder>.journey).
+folder="${3:-}"
+if [ -n "$folder" ]; then
+    folder_part="$(id_part "$folder")"
+    [ -n "$folder_part" ] || { echo "game folder name has no letters" >&2; exit 2; }
+    app_id="org.ps4recomp.$folder_part.$name_part"
+else
+    app_id="org.ps4recomp.$name_part"
+fi
 file_name="$(printf '%s' "$label" | tr -c 'A-Za-z0-9\n' '_' | tr -s '_' | sed 's/^_//; s/_$//')"
 [ -n "$file_name" ] || file_name="game"
 apk="$out/$file_name.apk"
@@ -68,6 +80,12 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

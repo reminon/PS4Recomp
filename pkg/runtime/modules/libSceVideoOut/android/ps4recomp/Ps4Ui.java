@@ -10,6 +10,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
@@ -332,6 +333,65 @@ public final class Ps4Ui {
                 GameMenu.show(a);
             }
         });
+    }
+
+    // ---- Starting another executable of the game (sceSystemServiceLoadExec) -------------------------
+
+    // The name part of an application id: lower case, other characters to "_", no leading digits or "_"
+    // (the same rule as scripts/build-android-apk.sh).
+    static String idPart(String s) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = Character.toLowerCase(s.charAt(i));
+            b.append((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ? c : '_');
+        }
+        int k = 0;
+        while (k < b.length() && (b.charAt(k) == '_' || Character.isDigit(b.charAt(k)))) k++;
+        return b.substring(k);
+    }
+
+    // Starts the app for the executable `path` (a guest path such as /app0/Journey/journey.elf): the
+    // application id is org.ps4recomp.<game folder>.<executable name>, built by build-android-apk.sh with
+    // the folder as its third argument. Ends this activity when it starts. False, after telling the player
+    // which app to install, when it is not there.
+    public static boolean loadExec(final Activity a, String path) {
+        String pkg = a.getPackageName();
+        String prefix = "org.ps4recomp.";
+        if (!pkg.startsWith(prefix)) return false;
+        String folder = pkg.substring(prefix.length());
+        int dot = folder.indexOf('.');
+        if (dot >= 0) folder = folder.substring(0, dot);
+        String file = path.substring(path.lastIndexOf('/') + 1);
+        int ext = file.lastIndexOf('.');
+        final String exe = idPart(ext > 0 ? file.substring(0, ext) : file);
+        final String target = prefix + folder + "." + (exe.isEmpty() ? "game" : exe);
+        final String hint = "scripts/build-android-apk.sh <out dir> <title> " + folder;
+        final Intent intent = a.getPackageManager().getLaunchIntentForPackage(target);
+        if (intent == null) {
+            final String shown = path;
+            a.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    new AlertDialog.Builder(a)
+                            .setTitle("App not installed")
+                            .setMessage(shown + " is a separate app: install " + target + " (build it with " + hint
+                                    + " after recompiling the executable, with the title " + exe + ").")
+                            .setPositiveButton("OK", null)
+                            .show();
+                }
+            });
+            return false;
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        intent.putExtra("ps4recomp.exec", path);
+        a.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                a.startActivity(intent);
+                a.finish();
+            }
+        });
+        return true;
     }
 
     // ---- Vibration -----------------------------------------------------------------------------
