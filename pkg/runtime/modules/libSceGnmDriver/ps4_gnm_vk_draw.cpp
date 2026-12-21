@@ -723,6 +723,11 @@ Target* FindColorTarget(uint64_t addr) {
     return it == D.colors.end() ? nullptr : it->second.get();
 }
 
+Target* FindDepthTarget(uint64_t addr) {
+    auto it = D.depths.find(addr);
+    return it == D.depths.end() ? nullptr : it->second.get();
+}
+
 // The image view a T# of the draw samples, or null. `view_type` is the type the shader was built for.
 VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which = nullptr) {
     const VkImageViewType vt = ViewTypeOf(b.view_type, b.is_array);
@@ -773,6 +778,32 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
                 t->last_use = D.tick;
                 *uses_target = true;
                 if (which) *which = t;
+                return it->second;
+            }
+        }
+    }
+
+    // A depth buffer of this renderer at that address (fog, soft particles, depth of field read the depth the
+    // scene wrote): its depth aspect, as a sampled image. The guest memory behind it holds nothing the GPU wrote.
+    if (Target* d = FindDepthTarget(img.address)) {
+        static int logged_d;
+        if (logged_d++ < 8)
+            DLOG("sampling 0x%llx %ux%u type %u samples %u: depth target is %ux%u x%u fmt %d\n", (unsigned long long)img.address, img.width,
+                 img.height, (unsigned)img.type, img.num_samples, d->w, d->h, d->samples, (int)d->fmt);
+        if (d->w == img.width && d->h == img.height && d->samples == img.num_samples &&
+            (img.type == ps4gnm::ImageType::Color2D || img.type == ps4gnm::ImageType::Color2DMsaa) &&
+            (vt == VK_IMAGE_VIEW_TYPE_2D || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
+            const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ (1ull << 62);
+            auto it = d->sampled_views.find(key);
+            if (it == d->sampled_views.end()) {
+                VkComponentMapping cm{VkFromCompSwizzle(img.view_swizzle.r), VkFromCompSwizzle(img.view_swizzle.g),
+                                      VkFromCompSwizzle(img.view_swizzle.b), VkFromCompSwizzle(img.view_swizzle.a)};
+                it = d->sampled_views.emplace(key, MakeView(d->img, d->fmt, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_DEPTH_BIT)).first;
+            }
+            if (it->second) {
+                d->last_use = D.tick;
+                *uses_target = true;
+                if (which) *which = d;
                 return it->second;
             }
         }
