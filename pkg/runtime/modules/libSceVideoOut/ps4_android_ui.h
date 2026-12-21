@@ -19,6 +19,15 @@ bool ps4_android_permission(const char *permission);
 // motor strength 0..255, both 0 stops. A pad without motors (and device_id < 0) vibrates the phone
 // with the stronger of the two. False when there is no activity or dialog layer.
 bool ps4_android_rumble(int device_id, int large, int small);
+// The on-screen controls and the settings menu (TouchControls.java, GameMenu.java). The controls
+// start once, with the game; false when the dialog layer is missing.
+bool ps4_android_controls_start(void);
+// Opens the settings menu. False when there is none (the system then handles the Back key).
+bool ps4_android_menu_open(void);
+bool ps4_android_menu_available(void);
+// The on-screen controls' pad state (button bits as in ps4_pad_android.c, sticks -1..1 with y up,
+// triggers 0..1). Defined by the pad module.
+void ps4_pad_android_virtual(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
 // Hides the system bars (navigation and status) over the game window; called again on every focus gain.
 void ps4_android_immersive(void);
 

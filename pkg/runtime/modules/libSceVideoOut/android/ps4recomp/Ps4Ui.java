@@ -42,6 +42,14 @@ public final class Ps4Ui {
 
     static native void nativeText(int kind, int serial, String text, int caret);
 
+    // The on-screen controls' state (button bits of TouchControls, sticks -1..1 with y up, triggers 0..1).
+    static native void nativePad(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
+
+    // The settings menu's game settings: bit 1 controller vibration, bit 2 PS4 Pro mode.
+    static native int nativeSettings();
+
+    static native boolean nativeSetSettings(int bits);
+
     private static final int KINDS = 16;
     private static final AlertDialog[] dialogs = new AlertDialog[KINDS];
     private static final TextView[] bodies = new TextView[KINDS];
@@ -300,6 +308,28 @@ public final class Ps4Ui {
                 lp.bottomMargin = insetY + pad;
                 a.addContentView(t, lp);
                 icon = t;
+            }
+        });
+    }
+
+    // ---- On-screen controls and the settings menu ----------------------------------------------------
+
+    // Adds the touch controls and the settings button to the game window (once).
+    public static void controls(final Activity a) {
+        a.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                TouchControls.install(a);
+            }
+        });
+    }
+
+    // Opens the settings menu, or closes it when it is open.
+    public static void menu(final Activity a) {
+        a.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                GameMenu.show(a);
             }
         });
     }

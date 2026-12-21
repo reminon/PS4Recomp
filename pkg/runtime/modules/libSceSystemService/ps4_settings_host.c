@@ -208,4 +208,35 @@ int ps4_host_setting_vibration(void) {
     return atomic_load(&g_vibration);
 }
 
+// The settings the Android settings menu changes, as bits: 1 = controller vibration, 2 = PS4 Pro
+// mode. ps4_host_settings_bits reads the values in use.
+int ps4_host_settings_bits(void) {
+    ps4_host_settings_init();
+    return (atomic_load(&g_vibration) ? 1 : 0) | (g_pro ? 2 : 0);
+}
+
+// Stores the settings of ps4_host_settings_bits in the game's settings file (the next start reads
+// them) and applies vibration at once. The game read PS4 Pro mode at startup, so that one is for
+// the next start. Returns false when the file cannot be written.
+bool ps4_host_settings_store(int bits) {
+    ps4_host_settings_init();
+    atomic_store(&g_vibration, (bits & 1) != 0);
+    char dir[1500], key[256], base[256], path[1800];
+    settings_dir(dir, sizeof(dir));
+    if (!ps4_current_game_key(key, sizeof(key))) snprintf(key, sizeof(key), "default");
+    if (!ps4_game_key_for_root(NULL, ps4_vfs_get_app_root(), base, sizeof(base))) snprintf(base, sizeof(base), "default");
+    Ps4SettingsFile s = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .metal = 3};
+    ps4_settings_file_load(dir, key, base, &s);
+    if (s.lang < 0 || s.lang >= PS4_LANG_COUNT) s.lang = g_lang;
+    s.pro = (bits & 2) != 0;
+    s.vibration = (bits & 1) != 0;
+    s.hud = atomic_load(&g_hud) ? 1 : 0;
+    mkdir(dir, 0775);
+    snprintf(path, sizeof(path), "%s/%s.cfg", dir, key);
+    const bool ok = ps4_settings_file_write(path, &s);
+    fprintf(stderr, "[ps4-settings] %s %s: PS4 Pro mode %s, vibration %s\n", ok ? "stored in" : "cannot write", path,
+            s.pro ? "on" : "off", s.vibration ? "on" : "off");
+    return ok;
+}
+
 #endif // !__APPLE__

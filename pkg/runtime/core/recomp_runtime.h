@@ -148,6 +148,11 @@ int ps4_host_setting_upscale(void);
 int ps4_host_setting_hud(void);
 int ps4_host_setting_metal(void); // 0 = automatic, 3 = Metal 3, 4 = Metal 4
 int ps4_host_setting_vibration(void); // rumble; read on every pad read
+#if !defined(__APPLE__)
+// Android settings menu: bit 1 vibration, bit 2 PS4 Pro mode (ps4_host_settings_store keeps them for the next start).
+int ps4_host_settings_bits(void);
+bool ps4_host_settings_store(int bits);
+#endif
 // The settings window as a sheet of the game window (NSWindow). Main thread only; closed runs on
 // it once the window and the questions after it are gone. ps4_host_settings_available: false when
 // PS4_NO_DIALOGS forbids the window.

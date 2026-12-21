@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packages the recompiled game (libps4_app.so, from `ps4-recomp -target android-arm64`) into an
 # APK: a NativeActivity whose library is the game, plus the dex of the Java dialog layer
-# (pkg/runtime/modules/libSceVideoOut/android/ps4recomp/Ps4Ui.java).
+# (pkg/runtime/modules/libSceVideoOut/android/ps4recomp/*.java: dialogs, touch controls, settings menu).
 #
 #   scripts/build-android-apk.sh <out dir> [game title]
 #
@@ -52,7 +52,7 @@ mkdir -p "$work/classes" "$work/dex"
 
 # ---- Java: the dialog layer -> classes.dex
 javac -source 8 -target 8 -Xlint:-options -cp "$jar" -d "$work/classes" \
-    "$repo/pkg/runtime/modules/libSceVideoOut/android/ps4recomp/Ps4Ui.java"
+    "$repo"/pkg/runtime/modules/libSceVideoOut/android/ps4recomp/*.java
 "$bt/d8" --release --min-api 33 --lib "$jar" --output "$work/dex" $(find "$work/classes" -name '*.class')
 
 # ---- Manifest. android.app.lib_name is the library without "lib" and ".so".

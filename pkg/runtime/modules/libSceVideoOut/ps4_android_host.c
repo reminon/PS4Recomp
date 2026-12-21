@@ -395,6 +395,7 @@ static void *host_thread(void *arg) {
     mkdir(ROOT_DIR, 0775);
     start_log();
     load_env_file();
+    ps4_android_controls_start(); // the on-screen controls and the settings button
     fprintf(stderr, "[ps4-android] storage access granted, looking for a game in %s\n", ROOT_DIR);
     char game[1024];
     if (!find_game_dir(game, sizeof(game))) {

@@ -177,6 +177,10 @@ static bool pad_input(const AInputEvent *e) {
     const int32_t source = AInputEvent_getSource(e);
     bool used = false;
     if (type == AINPUT_EVENT_TYPE_KEY) {
+        if (AKeyEvent_getKeyCode(e) == AKEYCODE_BACK) { // the Back key or gesture opens the settings menu
+            if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP) return ps4_android_menu_open();
+            return ps4_android_menu_available();
+        }
         if ((source & AINPUT_SOURCE_GAMEPAD) != AINPUT_SOURCE_GAMEPAD && (source & AINPUT_SOURCE_DPAD) != AINPUT_SOURCE_DPAD)
             return false;
         const int32_t action = AKeyEvent_getAction(e);
@@ -197,6 +201,46 @@ static bool pad_input(const AInputEvent *e) {
         used = true;
     }
     return used;
+}
+
+// The on-screen controls (Ps4Ui, TouchControls.java) are one more gamepad, with this input device id.
+// It is read like the others: the pad used last is the one the game sees.
+#define VIRTUAL_DEVICE_ID (-100)
+// Button bits of the touch controls, as TouchControls.java sends them.
+enum {
+    VB_CROSS = 1 << 0, VB_CIRCLE = 1 << 1, VB_SQUARE = 1 << 2, VB_TRIANGLE = 1 << 3, VB_L1 = 1 << 4, VB_R1 = 1 << 5,
+    VB_L3 = 1 << 6, VB_R3 = 1 << 7, VB_OPTIONS = 1 << 8, VB_SHARE = 1 << 9, VB_UP = 1 << 10, VB_DOWN = 1 << 11,
+    VB_LEFT = 1 << 12, VB_RIGHT = 1 << 13, VB_L2 = 1 << 14, VB_R2 = 1 << 15,
+};
+
+void ps4_pad_android_virtual(int buttons, float lx, float ly, float rx, float ry, float l2, float r2) {
+    pthread_mutex_lock(&g_pad_mutex);
+    PadDevice *d = device_for(VIRTUAL_DEVICE_ID);
+    ps4_pad_gc_input *in = &d->in;
+    in->a = (buttons & VB_CROSS) != 0;
+    in->b = (buttons & VB_CIRCLE) != 0;
+    in->x = (buttons & VB_SQUARE) != 0;
+    in->y = (buttons & VB_TRIANGLE) != 0;
+    in->l1 = (buttons & VB_L1) != 0;
+    in->r1 = (buttons & VB_R1) != 0;
+    in->l3 = (buttons & VB_L3) != 0;
+    in->r3 = (buttons & VB_R3) != 0;
+    in->menu = (buttons & VB_OPTIONS) != 0;
+    in->touch_click = (buttons & VB_SHARE) != 0;
+    in->up = (buttons & VB_UP) != 0;
+    in->down = (buttons & VB_DOWN) != 0;
+    in->left = (buttons & VB_LEFT) != 0;
+    in->right = (buttons & VB_RIGHT) != 0;
+    in->l2 = l2;
+    in->r2 = r2;
+    in->l2_pressed = (buttons & VB_L2) != 0;
+    in->r2_pressed = (buttons & VB_R2) != 0;
+    in->lx = lx; // y is up, as ps4_pad_map wants it
+    in->ly = ly;
+    in->rx = rx;
+    in->ry = ry;
+    d->seen = ++g_events;
+    pthread_mutex_unlock(&g_pad_mutex);
 }
 
 // ---- Reading ----------------------------------------------------------------------------------

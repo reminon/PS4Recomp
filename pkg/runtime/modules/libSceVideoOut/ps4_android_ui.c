@@ -33,6 +33,7 @@
 #include "ps4_msg_dialog.h"
 #include "ps4_np_commerce.h"
 #include "ps4_np_profile_dialog.h"
+#include "recomp_runtime.h"
 
 #define LOG_TAG "ps4recomp"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -56,7 +57,7 @@ static struct {
     JavaVM *vm;
     jobject activity;
     jclass cls;
-    jmethodID panel, progress, text, set_text, set_caret, dismiss, icon, permission, rumble, immersive;
+    jmethodID panel, progress, text, set_text, set_caret, dismiss, icon, permission, rumble, immersive, controls, menu;
     bool ready;
 } g_ui;
 
@@ -132,6 +133,23 @@ static jstring utf16_string(JNIEnv *env, const uint16_t *s, uint32_t len) {
 // Callbacks from Ps4Ui, on the UI thread.
 static void JNICALL native_button(JNIEnv *env, jclass cls, jint kind, jint serial, jint index, jint caret);
 static void JNICALL native_text(JNIEnv *env, jclass cls, jint kind, jint serial, jstring text, jint caret);
+// The on-screen controls and the settings menu, on the UI thread.
+static void JNICALL native_pad(JNIEnv *env, jclass cls, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat l2,
+                               jfloat r2) {
+    (void)env;
+    (void)cls;
+    ps4_pad_android_virtual(buttons, lx, ly, rx, ry, l2, r2);
+}
+static jint JNICALL native_settings(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return ps4_host_settings_bits();
+}
+static jboolean JNICALL native_set_settings(JNIEnv *env, jclass cls, jint bits) {
+    (void)env;
+    (void)cls;
+    return ps4_host_settings_store(bits) ? JNI_TRUE : JNI_FALSE;
+}
 
 static bool clear_exception(JNIEnv *env) {
     if (!(*env)->ExceptionCheck(env)) return false;
@@ -164,8 +182,11 @@ static void init_once(void) {
     const JNINativeMethod natives[] = {
         {"nativeButton", "(IIII)V", (void *)native_button},
         {"nativeText", "(IILjava/lang/String;I)V", (void *)native_text},
+        {"nativePad", "(IFFFFFF)V", (void *)native_pad},
+        {"nativeSettings", "()I", (void *)native_settings},
+        {"nativeSetSettings", "(I)Z", (void *)native_set_settings},
     };
-    if ((*env)->RegisterNatives(env, g_ui.cls, natives, 2) != JNI_OK) {
+    if ((*env)->RegisterNatives(env, g_ui.cls, natives, 5) != JNI_OK) {
         clear_exception(env);
         LOGE("Ps4Ui natives cannot be registered");
         return;
@@ -201,12 +222,37 @@ static void init_once(void) {
     snprintf(sig, sizeof sig, "(%s)V", act);
     g_ui.immersive = (*env)->GetStaticMethodID(env, g_ui.cls, "immersive", sig);
     clear_exception(env);
+    g_ui.controls = (*env)->GetStaticMethodID(env, g_ui.cls, "controls", sig);
+    clear_exception(env);
+    g_ui.menu = (*env)->GetStaticMethodID(env, g_ui.cls, "menu", sig);
+    clear_exception(env);
     g_ui.ready = true;
 }
 
 static JNIEnv *ui_env(void) {
     pthread_once(&g_once, init_once);
     return g_ui.ready ? thread_env() : NULL;
+}
+
+bool ps4_android_controls_start(void) {
+    JNIEnv *env = ui_env();
+    if (!env || !g_ui.controls) return false;
+    (*env)->CallStaticVoidMethod(env, g_ui.cls, g_ui.controls, g_ui.activity);
+    clear_exception(env);
+    return true;
+}
+
+bool ps4_android_menu_available(void) {
+    JNIEnv *env = ui_env();
+    return env && g_ui.menu;
+}
+
+bool ps4_android_menu_open(void) {
+    JNIEnv *env = ui_env();
+    if (!env || !g_ui.menu) return false;
+    (*env)->CallStaticVoidMethod(env, g_ui.cls, g_ui.menu, g_ui.activity);
+    clear_exception(env);
+    return true;
 }
 
 void ps4_android_immersive(void) {
