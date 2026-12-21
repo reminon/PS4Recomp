@@ -1725,7 +1725,7 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     return true;
 }
 
-void TraceDraw(Target* t, uint64_t n, const char* info);
+void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     ProfScope prof_draw(kProfDraw);
     Lap lap;
@@ -2188,12 +2188,13 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         if (trace_addr && (long)D.presented == trace_frame && colors[0] && colors[0]->addr == trace_addr) {
             char info[400];
             snprintf(info, sizeof info,
-                     "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cull %d",
+                     "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cmp %u clear %d/%d htile %d 0x%llx cull %d",
                      (unsigned long long)vs_addr, (unsigned long long)ps_addr, direct_index ? "indexed" : "arrays", draw_count,
                      args.num_instances, vp.origin_x, vp.origin_y, vp.width, vp.height, vp.znear, vp.zfar, sc.offset.x, sc.offset.y,
                      sc.extent.width, sc.extent.height, (int)rs.blend[0].enable, (unsigned)rs.blend[0].write_mask, (int)rs.ds.depth_test,
-                     (int)rs.ds.depth_write, (int)rs.raster.cull_front_and_back);
-            TraceDraw(colors[0], D.drawn, info);
+                     (int)rs.ds.depth_write, (unsigned)rs.ds.depth_compare, (int)rs.depth.depth_clear_enable, (int)rs.depth.stencil_clear_enable,
+                     (int)rs.depth.htile_enable, (unsigned long long)rs.depth.htile_address, (int)rs.raster.cull_front_and_back);
+            TraceDraw(colors[0], depth, D.drawn, info);
         }
     }
     return true;
@@ -2253,7 +2254,7 @@ void DecodeTexel(VkFormat fmt, const uint8_t* p, float* v) {
 // Debug: PS4_VK_TRACE_TARGET=<hex address> with PS4_VK_DUMP_FRAME=<n>: after every draw into that target during the n-th
 // presented frame, logs the draw (shaders, counts, viewport, scissor, blend) and, when the target's picture changed, writes
 // it as an eighth-size PPM (trace_<draw>.ppm). The first file that shows something wrong names the draw that caused it.
-void TraceDraw(Target* t, uint64_t n, const char* info) {
+void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info) {
     static std::vector<uint8_t> last;
     static int files;
     const uint32_t bpp = DumpBytesPerPixel(t->fmt);
@@ -2270,8 +2271,36 @@ void TraceDraw(Target* t, uint64_t n, const char* info) {
     rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     rg.imageExtent = {t->w, t->h, 1};
     vkCmdCopyImageToBuffer(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &rg);
+    VkBuffer dbuf = VK_NULL_HANDLE;
+    VkDeviceSize doff = 0;
+    uint8_t* dhost = nullptr;
+    const bool dump_depth = depth && (depth->fmt == VK_FORMAT_D32_SFLOAT || depth->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) && depth->samples == 1 &&
+                            ArenaAlloc((VkDeviceSize)depth->w * depth->h * 4, &dbuf, &doff, &dhost);
+    if (dump_depth) {
+        VkBufferImageCopy dg{};
+        dg.bufferOffset = doff;
+        dg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        dg.imageExtent = {depth->w, depth->h, 1};
+        vkCmdCopyImageToBuffer(cmd, depth->img, VK_IMAGE_LAYOUT_GENERAL, dbuf, 1, &dg);
+    }
     Barrier(cmd);
     ps4draw::Flush(true);
+    char dstat[160] = "";
+    if (dump_depth) {
+        const float* z = (const float*)dhost;
+        const size_t cnt = (size_t)depth->w * depth->h;
+        double mn = 1e30, mx = -1e30, sum = 0;
+        size_t at1 = 0;
+        for (size_t i = 0; i < cnt; i += 7) {
+            mn = std::min(mn, (double)z[i]);
+            mx = std::max(mx, (double)z[i]);
+            sum += z[i];
+            at1 += z[i] >= 0.9999f;
+        }
+        const size_t k = (cnt + 6) / 7;
+        snprintf(dstat, sizeof dstat, " | depth 0x%llx min %.4f max %.4f mean %.4f at-far %.1f%%", (unsigned long long)depth->addr, mn, mx, sum / k,
+                 100.0 * at1 / k);
+    }
     const uint32_t qw = std::max(1u, t->w / 8), qh = std::max(1u, t->h / 8);
     std::vector<uint8_t> img((size_t)qw * qh * 3);
     for (uint32_t y = 0; y < qh; ++y)
@@ -2281,7 +2310,7 @@ void TraceDraw(Target* t, uint64_t n, const char* info) {
             for (int c = 0; c < 3; ++c) img[((size_t)y * qw + x) * 3 + c] = (uint8_t)(std::min(1.f, std::max(0.f, v[c])) * 255.f + 0.5f);
         }
     const bool changed = img != last;
-    DLOG("trace draw #%llu: %s%s\n", (unsigned long long)n, info, changed ? " [target changed]" : "");
+    DLOG("trace draw #%llu: %s%s%s\n", (unsigned long long)n, info, dstat, changed ? " [target changed]" : "");
     if (!changed || files >= 150) return;
     last = img;
     const char* dir = getenv("PS4_VK_DUMP_DIR");
