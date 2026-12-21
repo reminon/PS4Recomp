@@ -486,9 +486,27 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     return vkr::DrawImpl(ctx, regs, args);
 }
 
-void Dispatch(GuestContext*, const uint32_t*, uint32_t, uint32_t, uint32_t, uint64_t, const char*, int) {
+void Dispatch(GuestContext*, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect, const char* name, int queue) {
     static std::atomic<bool> logged{false};
     NoteSkipOnce(logged, "Dispatch");
+    // Which compute programs the game runs, so that the ones that matter can be implemented: each distinct program
+    // address is named once, with its first group counts and its thread group size (COMPUTE_PGM_LO/HI, NUM_THREAD).
+    if (regs) {
+        const uint64_t pgm = (((uint64_t)regs[0x2e0d] << 32) | regs[0x2e0c]) << 8;
+        static uint64_t seen[16];
+        static std::atomic<int> nseen{0};
+        const int n = std::min(nseen.load(), 16);
+        bool known = false;
+        for (int i = 0; i < n; ++i)
+            if (seen[i] == pgm) known = true;
+        if (!known && nseen.load() < 16) {
+            seen[nseen.load()] = pgm;
+            nseen.fetch_add(1);
+            VKLOG("skipped dispatch: program 0x%llx queue %s%s groups %ux%ux%u (indirect 0x%llx) threads %ux%ux%u\n", (unsigned long long)pgm,
+                  name ? name : "?", queue == 1 ? " (compute ring)" : "", x, y, z, (unsigned long long)indirect, regs[0x2e07] & 0xffff,
+                  regs[0x2e08] & 0xffff, regs[0x2e09] & 0xffff);
+        }
+    }
     R.n_skipped_dispatches.fetch_add(1, std::memory_order_relaxed);
 }
 

@@ -116,6 +116,8 @@ struct Tex {
     uint32_t levels = 1, layers = 1;
     uint64_t hash = 0;
     uint64_t hash_frame = 0; // the presented-frame count at which the guest bytes were last hashed
+    uint64_t quick = 0;      // the cheap sample of the guest bytes at the last check
+    uint64_t full_frame = 0; // the presented-frame count of the last full sample hash
     uint64_t last_use = 0;
     uint64_t bytes = 0;
     std::map<uint64_t, VkImageView> views;
@@ -159,6 +161,7 @@ struct DrawState {
     Target* pass_depth = nullptr;
     bool written_since_barrier = false;
     uint64_t draws = 0, drawn = 0, tex_uploads = 0, passes = 0;
+    uint64_t pass_key_changes = 0, pass_reopens = 0, pass_feedback_ends = 0;
     uint64_t skipped[kSkipCount] = {};
     uint64_t tick = 0;
     uint64_t presented = 1; // presented frames, plus one
@@ -690,6 +693,28 @@ uint64_t SampleHash(uint64_t addr, uint64_t bytes) {
     return h;
 }
 
+// A cheap check of a texture's guest bytes: the first and last page and 128 cache lines spread over the rest. A
+// texture that is rewritten (re-streamed into the same address) differs here; the full sample hash above still
+// runs every kFullHashEvery frames and whenever this one changes, so a small partial update is seen within that.
+constexpr uint64_t kFullHashEvery = 8;
+
+uint64_t QuickHash(uint64_t addr, uint64_t bytes) {
+    ProfScope prof(kProfHash, 0);
+    if (!GuestRangeOk(addr, 1)) return 0;
+    bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
+    const uint8_t* p = D.g->mem_base + addr;
+    uint64_t h = Fnv(&bytes, sizeof(bytes));
+    const uint64_t edge = std::min<uint64_t>(bytes, 4096);
+    h = Fnv(p, (size_t)edge, h);
+    if (bytes > 8192) {
+        h = Fnv(p + bytes - 4096, 4096, h);
+        const uint64_t span = bytes - 8192;
+        const uint64_t step = std::max<uint64_t>(64, (span / 128) & ~63ull);
+        for (uint64_t o = 4096; o + 16 <= bytes - 4096; o += step) h = Fnv(p + o, 16, h);
+    }
+    return h;
+}
+
 Target* FindColorTarget(uint64_t addr) {
     auto it = D.colors.find(addr);
     return it == D.colors.end() ? nullptr : it->second.get();
@@ -783,7 +808,24 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
     auto& slot = D.texes[key];
     // A texture's guest bytes are checked for changes once per presented frame, not at every draw that samples it:
     // the game does not rewrite a texture between two draws of one frame.
-    const uint64_t hash = slot && slot->hash_frame == D.presented ? slot->hash : SampleHash(img.address, lay.total_size);
+    // Past that, a texture whose cheap sample is unchanged is taken as unchanged until the next full check.
+    uint64_t hash, quick = 0;
+    bool have_quick = false;
+    if (slot && slot->hash_frame == D.presented) {
+        hash = slot->hash;
+    } else if (slot) {
+        quick = QuickHash(img.address, lay.total_size);
+        have_quick = true;
+        if (quick == slot->quick && D.presented - slot->full_frame < kFullHashEvery) {
+            hash = slot->hash;
+        } else {
+            hash = SampleHash(img.address, lay.total_size);
+            slot->full_frame = D.presented;
+        }
+        slot->quick = quick;
+    } else {
+        hash = SampleHash(img.address, lay.total_size);
+    }
     if (slot) slot->hash_frame = D.presented;
     if (slot && slot->hash != hash) {
         // contents changed: a new image; the old one stays for the work already recorded
@@ -802,6 +844,8 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
         t->layers = layers;
         t->hash = hash;
         t->hash_frame = D.presented;
+        t->full_frame = D.presented;
+        t->quick = have_quick ? quick : QuickHash(img.address, lay.total_size);
         t->bytes = lay.total_size;
         const VkExtent3D ext{img.width, img.height, d3 ? img.depth : 1};
         const uint32_t arr = d3 ? 1 : layers;
@@ -1689,6 +1733,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     lap.skip();
     if (vso.samples_target || pso.samples_target) {
         if (D.written_since_barrier) {
+            if (D.pass_open) D.pass_feedback_ends++;
             EndPass(cmd);
             D.written_since_barrier = false;
         }
@@ -1721,6 +1766,8 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     for (uint32_t i = 0; i < 8; ++i) Put(pkey, colors[i]);
     Put(pkey, depth);
     if (!D.pass_open || D.pass_key != pkey) {
+        if (D.pass_open) D.pass_key_changes++;
+        else D.pass_reopens++;
         EndPass(cmd);
         VkRenderingAttachmentInfoKHR ca[8] = {};
         uint32_t nc = 0;
@@ -2004,6 +2051,8 @@ void PrintDrawStats() {
         }
     fprintf(stderr, "%s; unimplemented work skipped so far: %llu\n", any ? "" : " none",
             (unsigned long long)g_vk_skipped_work.load());
+    DLOG("  render passes begun: %llu after another target set, %llu with none open (%llu ended by sampling a target written in the pass)\n",
+         (unsigned long long)D.pass_key_changes, (unsigned long long)D.pass_reopens, (unsigned long long)D.pass_feedback_ends);
     for (int i = 0; i < kProfParts; ++i)
         if (g_prof.calls[i])
             DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,
