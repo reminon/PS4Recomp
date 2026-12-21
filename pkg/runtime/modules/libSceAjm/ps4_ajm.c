@@ -327,6 +327,42 @@ static bool ajm_ensure_pcm(AjmInstance *inst, size_t bytes) {
     return true;
 }
 
+// Debug: PS4_AJM_DUMP_DIR=<dir> writes what each instance decoded, as the raw PCM the guest gets (ajm_<id>.raw, at most
+// 24 MB each), and logs its format once: whether noise in the music comes from the decoder or from later in the chain.
+static void ajm_dump(AjmInstance *inst, const uint8_t *data, size_t bytes) {
+    static const char *dir = NULL;
+    static int checked = 0;
+    if (!checked) {
+        checked = 1;
+        dir = getenv("PS4_AJM_DUMP_DIR");
+        if (dir && !*dir) dir = NULL;
+    }
+    if (!dir || !bytes) return;
+    static struct { uint32_t id; FILE *f; size_t total; } files[16];
+    for (int i = 0; i < 16; ++i) {
+        if (files[i].f && files[i].id == inst->id) {
+            if (files[i].f == (FILE *)1 || files[i].total >= (24u << 20)) return;
+            fwrite(data, 1, bytes, files[i].f);
+            files[i].total += bytes;
+            if (files[i].total >= (24u << 20)) { fclose(files[i].f); files[i].f = (FILE *)1; }
+            return;
+        }
+        if (!files[i].f) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/ajm_%u.raw", dir, inst->id);
+            files[i].f = fopen(path, "wb");
+            files[i].id = inst->id;
+            fprintf(stderr, "[AJM] dump inst %u: codec %d format %d, %d channels, %d Hz, %d samples per frame -> %s (%s)\n", inst->id,
+                    (int)inst->codec_type, (int)inst->format, (int)inst->at9_info.channels, (int)inst->at9_info.samplingRate,
+                    (int)inst->at9_info.frameSamples, path, files[i].f ? "open" : "FAILED");
+            if (!files[i].f) { files[i].f = (FILE *)1; return; }
+            fwrite(data, 1, bytes, files[i].f);
+            files[i].total = bytes;
+            return;
+        }
+    }
+}
+
 // --- sparse output writer (split output buffers) ---
 typedef struct {
     AjmParsedJob *job;
@@ -545,6 +581,7 @@ static int32_t at9_decode(AjmInstance *inst, AjmParsedJob *job, uint8_t **pin, s
         uint32_t n = avail;
         if (g->init.total_samples != 0 && g->current.total_samples < n) n = g->current.total_samples;
 
+        ajm_dump(inst, inst->pcm_buffer + (size_t)skip * ch * ss, (size_t)n * ch * ss);
         size_t written = ajm_out_write(out, inst->pcm_buffer + (size_t)skip * ch * ss, (size_t)n * ch * ss);
         uint32_t wrote_samples = (uint32_t)(written / (ch * ss));
         g->current.skipped_samples = (uint16_t)(g->current.skipped_samples + (fs - wrote_samples));
