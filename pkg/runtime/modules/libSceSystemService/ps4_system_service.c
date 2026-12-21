@@ -204,7 +204,7 @@ int32_t sceSystemServiceLoadExec(const char *path, const char *argv[]) {
     if (ps4_android_load_exec(path) == 0) {
         return 0;
     }
-    fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec: no app for %s is installed\n", path);
+    fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec: %s is not part of this app\n", path);
     return (int32_t)ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
 #else
     fprintf(stderr, "[ps4-system] sceSystemServiceLoadExec is not supported on this host\n");

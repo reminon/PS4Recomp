@@ -12,8 +12,9 @@
 // the one named like the app: an app whose package is org.ps4recomp.<name> (one APK per game, see
 // scripts/build-android-apk.sh) uses /sdcard/PS4Recomp/<name>. Only a generic app (package
 // org.ps4recomp.game) takes the first directory (by name) that holds guest_image.bin. A game with
-// several executables (a launcher that starts them with sceSystemServiceLoadExec) has one app per
-// executable, org.ps4recomp.<name>.<executable>: the same folder, with guest_image.<executable>.bin.
+// several executables (a launcher that starts them with sceSystemServiceLoadExec) is one app with a
+// process per executable, org.ps4recomp.<name>:<executable>: the same folder, with
+// guest_image.<executable>.bin.
 // The game's files
 // and guest_image.bin live there together. Saves and settings go to /sdcard/PS4Recomp/data
 // (PS4RECOMP_DATA_DIR) unless the environment names another place. PS4_LOCALES carries the
@@ -289,13 +290,13 @@ static void package_game_name(char *out, size_t n) {
     proc[got] = '\0';
     if (strncmp(proc, prefix, sizeof(prefix) - 1) != 0) return;
     const char *name = proc + sizeof(prefix) - 1;
-    // org.ps4recomp.<folder>[.<executable>]: an app for a second executable of the same game
-    // (started by sceSystemServiceLoadExec) shares the first one's folder.
+    // org.ps4recomp.<folder>[:<executable>]: a second executable of the same game (started by
+    // sceSystemServiceLoadExec) runs in the process ":<executable>" of the same app and shares the folder.
     size_t len = strcspn(name, ".:");
     if (!len || strchr(name, '/') || (len == 4 && strncmp(name, "game", 4) == 0)) return;
     snprintf(out, n, "%.*s", (int)len, name);
-    if (name[len] == '.' && name[len + 1]) {
-        snprintf(g_image, sizeof g_image, "guest_image.%.*s.bin", (int)strcspn(name + len + 1, ":"), name + len + 1);
+    if (name[len] == ':' && name[len + 1]) {
+        snprintf(g_image, sizeof g_image, "guest_image.%s.bin", name + len + 1);
     }
 }
 

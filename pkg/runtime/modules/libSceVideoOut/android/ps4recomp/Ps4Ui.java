@@ -8,6 +8,7 @@ package ps4recomp;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -350,38 +351,33 @@ public final class Ps4Ui {
         return b.substring(k);
     }
 
-    // Starts the app for the executable `path` (a guest path such as /app0/Journey/journey.elf): the
-    // application id is org.ps4recomp.<game folder>.<executable name>, built by build-android-apk.sh with
-    // the folder as its third argument. Ends this activity when it starts. False, after telling the player
-    // which app to install, when it is not there.
+    // Starts the executable `path` (a guest path such as /app0/Journey/Journey.elf): an activity of this
+    // app named Exe_<file name without extension, lower case>, in a process of its own (built into the APK by
+    // build-android-apk.sh with name=<out dir>). Ends this activity when it starts. False, after telling the
+    // player what is missing, when this app has no such executable.
     public static boolean loadExec(final Activity a, String path) {
-        String pkg = a.getPackageName();
-        String prefix = "org.ps4recomp.";
-        if (!pkg.startsWith(prefix)) return false;
-        String folder = pkg.substring(prefix.length());
-        int dot = folder.indexOf('.');
-        if (dot >= 0) folder = folder.substring(0, dot);
         String file = path.substring(path.lastIndexOf('/') + 1);
         int ext = file.lastIndexOf('.');
         final String exe = idPart(ext > 0 ? file.substring(0, ext) : file);
-        final String target = prefix + folder + "." + (exe.isEmpty() ? "game" : exe);
-        final String hint = "scripts/build-android-apk.sh <out dir> <title> " + folder;
-        final Intent intent = a.getPackageManager().getLaunchIntentForPackage(target);
-        if (intent == null) {
+        final ComponentName target = new ComponentName(a.getPackageName(), "ps4recomp.Exe_" + exe);
+        try {
+            a.getPackageManager().getActivityInfo(target, 0);
+        } catch (PackageManager.NameNotFoundException e) {
             final String shown = path;
             a.runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
                     new AlertDialog.Builder(a)
-                            .setTitle("App not installed")
-                            .setMessage(shown + " is a separate app: install " + target + " (build it with " + hint
-                                    + " after recompiling the executable, with the title " + exe + ").")
+                            .setTitle("Executable not in this app")
+                            .setMessage(shown + " was not built into this app. Add it with scripts/build-android-apk.sh <out dir> <title> "
+                                    + exe + "=<out dir of " + exe + ">.")
                             .setPositiveButton("OK", null)
                             .show();
                 }
             });
             return false;
         }
+        final Intent intent = new Intent().setComponent(target);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
         intent.putExtra("ps4recomp.exec", path);
         a.runOnUiThread(new Runnable() {

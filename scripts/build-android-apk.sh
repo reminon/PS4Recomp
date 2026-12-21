@@ -3,7 +3,7 @@
 # APK: a NativeActivity whose library is the game, plus the dex of the Java dialog layer
 # (pkg/runtime/modules/libSceVideoOut/android/ps4recomp/*.java: dialogs, touch controls, settings menu).
 #
-#   scripts/build-android-apk.sh <out dir> [game title]
+#   scripts/build-android-apk.sh <out dir> [game title [name=<out dir>]...]
 #
 # <out dir> is the directory the CLI wrote libps4_app.so and guest_image.bin to. The game title
 # (default: the name of <out dir>) is the app's name on the device, and the APK file and the
@@ -12,12 +12,18 @@
 # use), so every build of it installs over the one before. The game's own files and guest_image.bin
 # go to /sdcard/PS4Recomp/<game>/ on the device (see ps4_android_host.c); they are not in the APK.
 #
+# A game with several executables (a launcher whose menu starts the games with
+# sceSystemServiceLoadExec, such as Journey/Flower/flOw) is one APK: the arguments after the title
+# add the other executables as name=<out dir>, where name is the file name without extension
+# (Journey.elf: journey=<its out dir>). Each becomes its own library, activity and process. The images
+# are written next to the launcher's as <out dir>/guest_image.<name>.bin.
+#
 # Tools: an Android SDK with build-tools and platforms/android-33 (ANDROID_HOME, ANDROID_SDK_ROOT,
 # /opt/android-sdk or /usr/lib/android-sdk), a JDK (javac, keytool) and python3.
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <out dir> [title [game folder]]" >&2
+    echo "usage: $0 <out dir> [title [name=out dir]...]" >&2
     exit 2
 fi
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,17 +32,21 @@ label="${2:-$(basename "$out")}"
 id_part() { printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_' | sed 's/^[0-9_]*//'; }
 name_part="$(id_part "$label")"
 [ -n "$name_part" ] || name_part="game"
-# A third argument names the game folder (/sdcard/PS4Recomp/<folder>) this app shares with the game's
-# other executables: the application id becomes org.ps4recomp.<folder>.<title>, which is what
-# sceSystemServiceLoadExec looks for ("/app0/Journey/journey.elf" -> <folder>.journey).
-folder="${3:-}"
-if [ -n "$folder" ]; then
-    folder_part="$(id_part "$folder")"
-    [ -n "$folder_part" ] || { echo "game folder name has no letters" >&2; exit 2; }
-    app_id="org.ps4recomp.$folder_part.$name_part"
-else
-    app_id="org.ps4recomp.$name_part"
-fi
+app_id="org.ps4recomp.$name_part"
+# More executables of the game (a launcher that starts them with sceSystemServiceLoadExec) go into the
+# same APK as name=<out dir>: each is its own library and activity, in its own process, started by
+# the launcher through "/app0/.../<name>.elf". All share the game folder; the image of an extra
+# executable is guest_image.<name>.bin there.
+shift $(( $# < 2 ? $# : 2 ))
+exe_names=()
+exe_dirs=()
+for spec in "$@"; do
+    en="$(id_part "${spec%%=*}")"
+    ed="${spec#*=}"
+    [ -n "$en" ] && [ "$spec" != "$en" ] && [ -f "$ed/libps4_app.so" ] || { echo "bad executable '$spec': expected name=<out dir with libps4_app.so>" >&2; exit 2; }
+    exe_names+=("$en")
+    exe_dirs+=("$(cd "$ed" && pwd)")
+done
 file_name="$(printf '%s' "$label" | tr -c 'A-Za-z0-9\n' '_' | tr -s '_' | sed 's/^_//; s/_$//')"
 [ -n "$file_name" ] || file_name="game"
 apk="$out/$file_name.apk"
@@ -63,11 +73,31 @@ rm -rf "$work"
 mkdir -p "$work/classes" "$work/dex"
 
 # ---- Java: the dialog layer -> classes.dex
+mkdir -p "$work/gen/ps4recomp"
+for en in ${exe_names[@]+"${exe_names[@]}"}; do
+    printf 'package ps4recomp;\npublic class Exe_%s extends android.app.NativeActivity {}\n' "$en" > "$work/gen/ps4recomp/Exe_$en.java"
+done
 javac -source 8 -target 8 -Xlint:-options -cp "$jar" -d "$work/classes" \
-    "$repo"/pkg/runtime/modules/libSceVideoOut/android/ps4recomp/*.java
+    "$repo"/pkg/runtime/modules/libSceVideoOut/android/ps4recomp/*.java $(find "$work/gen" -name '*.java')
 "$bt/d8" --release --min-api 33 --lib "$jar" --output "$work/dex" $(find "$work/classes" -name '*.class')
 
-# ---- Manifest. android.app.lib_name is the library without "lib" and ".so".
+# ---- Manifest. android.app.lib_name is the library without "lib" and ".so". Each extra executable is an
+# activity of its own, in its own process (:name), with its own library.
+exe_activities=""
+for en in ${exe_names[@]+"${exe_names[@]}"}; do
+    exe_activities="$exe_activities        <activity
+            android:name=\"ps4recomp.Exe_$en\"
+            android:label=\"$xml_label\"
+            android:exported=\"false\"
+            android:process=\":$en\"
+            android:launchMode=\"singleTask\"
+            android:screenOrientation=\"sensorLandscape\"
+            android:theme=\"@android:style/Theme.NoTitleBar.Fullscreen\"
+            android:configChanges=\"orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|colorMode|locale|layoutDirection|fontScale\">
+            <meta-data android:name=\"android.app.lib_name\" android:value=\"ps4_$en\" />
+        </activity>
+"
+done
 cat > "$work/AndroidManifest.xml" <<MANIFEST
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -80,12 +110,6 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
-    <queries>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-    </queries>
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -114,7 +138,7 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-    </application>
+$exe_activities    </application>
 </manifest>
 MANIFEST
 
@@ -122,14 +146,21 @@ MANIFEST
 # compressed, and 16 KiB aligned (zipalign -P 16), so the system maps it from the APK.
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" --manifest "$work/AndroidManifest.xml" \
     --min-sdk-version 33 --target-sdk-version 33 --version-code 1 --version-name 1.0
-python3 -I - "$work/base.apk" "$work/dex/classes.dex" "$lib" "$work/unaligned.apk" <<'PY'
+extra_libs=()
+for i in ${!exe_names[@]+"${!exe_names[@]}"}; do
+    extra_libs+=("${exe_names[$i]}" "${exe_dirs[$i]}/libps4_app.so")
+done
+python3 -I - "$work/base.apk" "$work/dex/classes.dex" "$lib" "$work/unaligned.apk" ${extra_libs[@]+"${extra_libs[@]}"} <<'PY'
 import sys, zipfile
 base, dex, lib, dst = sys.argv[1:5]
+extra = sys.argv[5:]
 with zipfile.ZipFile(base) as src, zipfile.ZipFile(dst, "w") as out:
     for item in src.infolist():
         out.writestr(item, src.read(item.filename))
     out.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
     out.write(lib, "lib/arm64-v8a/libps4_app.so", compress_type=zipfile.ZIP_STORED)
+    for name, path in zip(extra[0::2], extra[1::2]):
+        out.write(path, "lib/arm64-v8a/libps4_%s.so" % name, compress_type=zipfile.ZIP_STORED)
 PY
 "$bt/zipalign" -f -P 16 4 "$work/unaligned.apk" "$work/aligned.apk"
 
@@ -145,5 +176,9 @@ rm -f "$apk" "$apk.idsig"
     --out "$apk" "$work/aligned.apk"
 "$bt/apksigner" verify --verbose "$apk"
 "$bt/zipalign" -c -P 16 4 "$apk"
-ls -l "$apk" "$out/guest_image.bin"
-echo "install $apk; the game's files and guest_image.bin go to /sdcard/PS4Recomp/<game>/"
+# The images of the extra executables are named for the folder they go to.
+for i in ${!exe_names[@]+"${!exe_names[@]}"}; do
+    cp -f "${exe_dirs[$i]}/guest_image.bin" "$out/guest_image.${exe_names[$i]}.bin"
+done
+ls -l "$apk" "$out"/guest_image*.bin
+echo "install $apk; the game's files and the guest_image*.bin files go to /sdcard/PS4Recomp/$name_part/"
