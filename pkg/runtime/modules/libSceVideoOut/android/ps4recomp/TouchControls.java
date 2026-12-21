@@ -10,11 +10,13 @@
 package ps4recomp;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.hardware.input.InputManager;
@@ -23,6 +25,8 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -104,12 +108,36 @@ final class TouchControls extends View {
         if (instance != null) return;
         TouchControls t = new TouchControls(a);
         instance = t;
-        a.addContentView(t, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // The game's window surface belongs to the native renderer, so views added to the activity's own
+        // window are never drawn. The controls live in a window of their own, over the game: transparent,
+        // not focusable (keys, including Back, still reach the activity), and touches outside our views
+        // pass through.
+        FrameLayout root = new FrameLayout(a);
+        root.addView(t, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         View gear = new Gear(a);
-        int size = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 44, a.getResources().getDisplayMetrics()));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size);
+        int gs = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 44, a.getResources().getDisplayMetrics()));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(gs, gs);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        a.addContentView(gear, lp);
+        root.addView(gear, lp);
+        Dialog d = new Dialog(a, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        d.setContentView(root);
+        d.setCancelable(false);
+        Window w = d.getWindow();
+        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+        WindowManager.LayoutParams wl = w.getAttributes();
+        wl.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        wl.width = WindowManager.LayoutParams.MATCH_PARENT;
+        wl.height = WindowManager.LayoutParams.MATCH_PARENT;
+        w.setAttributes(wl);
+        w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        d.show();
         InputManager im = (InputManager) a.getSystemService(Context.INPUT_SERVICE);
         if (im != null) {
             deviceListener = new InputManager.InputDeviceListener() {
