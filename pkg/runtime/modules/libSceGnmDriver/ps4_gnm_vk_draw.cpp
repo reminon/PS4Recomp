@@ -135,6 +135,12 @@ struct Target {
     uint64_t addr = 0;
     bool depth = false;
     bool storage = false; // also a storage image (a compute shader writes it)
+    // The GPU never writes the guest memory behind a target, so a change of that memory since the target was last drawn
+    // into means the guest reused it (a texture streamed over a transient target): the image is stale for sampling.
+    uint64_t base_hash = 0;    // QuickHash of the guest bytes behind the target when it was last drawn into
+    uint64_t base_frame = 0;   // the presented-frame count of that hash
+    uint64_t stale_frame = 0;  // the presented-frame count at which `stale` was computed
+    bool stale = false;
     uint64_t last_use = 0;
     std::map<uint64_t, VkImageView> sampled_views;
 };
@@ -727,6 +733,45 @@ uint64_t QuickHash(uint64_t addr, uint64_t bytes) {
     return h;
 }
 
+uint32_t TargetBytesPerPixel(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_SRGB: return 1;
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8_SRGB:
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_D16_UNORM: case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return 2;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_R32G32_SINT: return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: return 16;
+    default: return 4;
+    }
+}
+
+// Called when a target is drawn into: what is in guest memory behind it now is the baseline the sampling check compares with.
+void RefreshTargetBase(Target* t) {
+    if (t->depth || t->base_frame == D.presented) return;
+    t->base_hash = QuickHash(t->addr, (uint64_t)t->w * t->h * TargetBytesPerPixel(t->fmt));
+    t->base_frame = D.presented;
+    t->stale = false;
+    t->stale_frame = D.presented;
+}
+
+// True when the guest wrote the memory behind the target since it was last drawn into (checked once per presented frame).
+bool TargetStale(Target* t) {
+    if (t->depth) return false;
+    if (t->stale_frame != D.presented) {
+        t->stale = QuickHash(t->addr, (uint64_t)t->w * t->h * TargetBytesPerPixel(t->fmt)) != t->base_hash;
+        t->stale_frame = D.presented;
+        if (t->stale) {
+            static int logged;
+            if (logged++ < 12)
+                DLOG("target 0x%llx %ux%u fmt %d: guest memory changed since it was drawn into, sampled as a texture\n",
+                     (unsigned long long)t->addr, t->w, t->h, (int)t->fmt);
+        }
+    }
+    return t->stale;
+}
+
 Target* FindColorTarget(uint64_t addr) {
     auto it = D.colors.find(addr);
     return it == D.colors.end() ? nullptr : it->second.get();
@@ -746,7 +791,7 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
     ps4gnm::SelectMipLevel(&img);
 
     // A render target of this renderer at that address.
-    if (Target* t = FindColorTarget(img.address)) {
+    if (Target* t = FindColorTarget(img.address); t && !TargetStale(t)) {
         static int logged_tg;
         if (logged_tg++ < 12)
             DLOG("sampling 0x%llx %ux%u type %u samples %u fmt %d: target is %ux%u x%u fmt %d\n", (unsigned long long)img.address, img.width,
@@ -1038,7 +1083,10 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
             delete old;
         });
     }
-    if (slot) return slot.get();
+    if (slot) {
+        RefreshTargetBase(slot.get());
+        return slot.get();
+    }
     const VkImageUsageFlags use = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                   (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
@@ -1069,6 +1117,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     }
     Barrier(cmd);
     slot = std::move(t);
+    RefreshTargetBase(slot.get());
     return slot.get();
 }
 
