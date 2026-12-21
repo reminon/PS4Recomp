@@ -147,7 +147,7 @@ MANIFEST
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" --manifest "$work/AndroidManifest.xml" \
     --min-sdk-version 33 --target-sdk-version 33 --version-code 1 --version-name 1.0
 extra_libs=()
-for i in ${!exe_names[@]+"${!exe_names[@]}"}; do
+for ((i = 0; i < ${#exe_names[@]}; i++)); do
     extra_libs+=("${exe_names[$i]}" "${exe_dirs[$i]}/libps4_app.so")
 done
 python3 -I - "$work/base.apk" "$work/dex/classes.dex" "$lib" "$work/unaligned.apk" ${extra_libs[@]+"${extra_libs[@]}"} <<'PY'
@@ -177,7 +177,7 @@ rm -f "$apk" "$apk.idsig"
 "$bt/apksigner" verify --verbose "$apk"
 "$bt/zipalign" -c -P 16 4 "$apk"
 # The images of the extra executables are named for the folder they go to.
-for i in ${!exe_names[@]+"${!exe_names[@]}"}; do
+for ((i = 0; i < ${#exe_names[@]}; i++)); do
     cp -f "${exe_dirs[$i]}/guest_image.bin" "$out/guest_image.${exe_names[$i]}.bin"
 done
 ls -l "$apk" "$out"/guest_image*.bin
