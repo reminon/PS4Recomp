@@ -163,6 +163,7 @@ struct DrawState {
     bool written_since_barrier = false;
     uint64_t draws = 0, drawn = 0, tex_uploads = 0, passes = 0;
     uint64_t pass_key_changes = 0, pass_reopens = 0, pass_feedback_ends = 0;
+    uint64_t compute_runs = 0, compute_words_back = 0;
     uint64_t skipped[kSkipCount] = {};
     uint64_t tick = 0;
     uint64_t presented = 1; // presented frames, plus one
@@ -1266,6 +1267,23 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
         if (logged++ < 8) DLOG("vkCreateGraphicsPipelines failed: VkResult %d\n", (int)r);
         p = VK_NULL_HANDLE;
     }
+    {
+        // What the first pipelines of a run are made of: the blend and depth state per colour target.
+        static int logged_p;
+        if (logged_p++ < 120) {
+            std::string desc;
+            char tmp[160];
+            for (uint32_t i = 0; i < nc; ++i) {
+                snprintf(tmp, sizeof(tmp), " [rt%u fmt %d blend %d%s src %u/%u dst %u/%u op %u/%u mask 0x%x]", i, (int)pd.color[i],
+                         (int)cba[i].blendEnable, rs.blend[i].unsupported ? " UNSUPPORTED" : "", (unsigned)rs.blend[i].src_rgb,
+                         (unsigned)rs.blend[i].src_alpha, (unsigned)rs.blend[i].dst_rgb, (unsigned)rs.blend[i].dst_alpha,
+                         (unsigned)rs.blend[i].op_rgb, (unsigned)rs.blend[i].op_alpha, (unsigned)rs.blend[i].write_mask);
+                desc += tmp;
+            }
+            DLOG("pipeline %s: topo %d depth fmt %d test %d write %d cmp %u%s%s\n", p ? "ok" : "FAILED", (int)pd.topo, (int)pd.depth,
+                 (int)ds.depth_test, (int)ds.depth_write, (unsigned)ds.depth_compare, desc.c_str(), "");
+        }
+    }
     D.pipes[key] = p;
     return p;
 }
@@ -1619,6 +1637,8 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
                 }
             }
         }
+        D.compute_runs++;
+        D.compute_words_back += changed;
         static int logged_wb;
         if (logged_wb++ < 6)
             DLOG("compute program 0x%llx: %llu words written back to %zu guest buffers\n", (unsigned long long)addr, (unsigned long long)changed,
@@ -2251,6 +2271,8 @@ void PrintDrawStats() {
         }
     fprintf(stderr, "%s; unimplemented work skipped so far: %llu\n", any ? "" : " none",
             (unsigned long long)g_vk_skipped_work.load());
+    DLOG("  compute dispatches run: %llu, words written back to guest memory: %llu\n", (unsigned long long)D.compute_runs,
+         (unsigned long long)D.compute_words_back);
     DLOG("  render passes begun: %llu after another target set, %llu with none open (%llu ended by sampling a target written in the pass)\n",
          (unsigned long long)D.pass_key_changes, (unsigned long long)D.pass_reopens, (unsigned long long)D.pass_feedback_ends);
     for (int i = 0; i < kProfParts; ++i)
