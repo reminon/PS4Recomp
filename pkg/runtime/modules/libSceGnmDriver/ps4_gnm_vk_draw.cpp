@@ -143,6 +143,13 @@ struct Target {
     bool stale = false;
     uint64_t last_use = 0;
     std::map<uint64_t, VkImageView> sampled_views;
+    // A depth target with a stencil plane: where the guest keeps that plane, and an R8 copy of it for the shaders that
+    // sample it as a texture (a mask the scene's stencil writes made), refreshed when the target was drawn into since.
+    uint64_t stencil_addr = 0;
+    uint64_t touched = 0;              // D.depth_epoch at the last draw or clear that used this depth target
+    uint64_t sten_stamp = ~0ull;       // `touched` when the copy was made
+    VkImage sten_img = VK_NULL_HANDLE;
+    VkDeviceMemory sten_mem = VK_NULL_HANDLE;
 };
 
 struct DrawState {
@@ -166,7 +173,7 @@ struct DrawState {
     // Fast clear (CMASK): the guest clears a colour target by filling its CMASK memory; the clear is taken by the next
     // draw into the target (as ps4_gnm_draw.mm does), which clears the image to CB_COLOR*_CLEAR_WORD first.
     std::unordered_map<uint64_t, bool> meta; // CMASK address of a target drawn into -> a clear is pending
-    uint64_t meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0;
+    uint64_t meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
     bool pass_open = false;
     VkCommandBuffer pass_cmd = VK_NULL_HANDLE;
     std::string pass_key;
@@ -782,6 +789,45 @@ Target* FindDepthTarget(uint64_t addr) {
     return it == D.depths.end() ? nullptr : it->second.get();
 }
 
+// The stencil plane of a depth target as a sampled R8 image (a title reads the stencil its scene wrote: a sky or object mask).
+VkImageView StencilView(Target* d, VkImageViewType vt, const ImageDesc& img) {
+    if (!d->sten_img) {
+        if (!CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8_UNORM, {d->w, d->h, 1}, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         0, &d->sten_img, &d->sten_mem))
+            return VK_NULL_HANDLE;
+        VkCommandBuffer cmd = Cmd();
+        EndPass(cmd);
+        ImgBarrier(cmd, d->sten_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    if (d->sten_stamp != d->touched) {
+        VkBuffer buf;
+        VkDeviceSize off;
+        uint8_t* host;
+        if (!ArenaAlloc((VkDeviceSize)d->w * d->h, &buf, &off, &host)) return VK_NULL_HANDLE;
+        VkCommandBuffer cmd = Cmd();
+        EndPass(cmd);
+        Barrier(cmd);
+        VkBufferImageCopy rg{};
+        rg.bufferOffset = off;
+        rg.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+        rg.imageExtent = {d->w, d->h, 1};
+        vkCmdCopyImageToBuffer(cmd, d->img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &rg);
+        Barrier(cmd);
+        rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        vkCmdCopyBufferToImage(cmd, buf, d->sten_img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        Barrier(cmd);
+        d->sten_stamp = d->touched;
+    }
+    const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ (1ull << 61);
+    auto it = d->sampled_views.find(key);
+    if (it == d->sampled_views.end()) {
+        VkComponentMapping cm{VkFromCompSwizzle(img.view_swizzle.r), VkFromCompSwizzle(img.view_swizzle.g),
+                              VkFromCompSwizzle(img.view_swizzle.b), VkFromCompSwizzle(img.view_swizzle.a)};
+        it = d->sampled_views.emplace(key, MakeView(d->sten_img, VK_FORMAT_R8_UNORM, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_COLOR_BIT)).first;
+    }
+    return it->second;
+}
+
 // The image view a T# of the draw samples, or null. `view_type` is the type the shader was built for.
 // Debug (PS4_VK_TRACE_TARGET): what the last T# resolved to, logged for every image a draw of the traced frame samples.
 struct SvInfo {
@@ -884,6 +930,19 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
                 if (which) *which = d;
                 g_sv.why = "depth target";
                 return it->second;
+            }
+        }
+    }
+
+    // The stencil plane of a depth buffer of this renderer.
+    for (auto& kv : D.depths) {
+        Target* d = kv.second.get();
+        if (d->stencil_addr && d->stencil_addr == img.address && HasStencil(d->fmt) && d->samples == 1 && d->w == img.width &&
+            d->h == img.height && (vt == VK_IMAGE_VIEW_TYPE_2D || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
+            if (VkImageView v = StencilView(d, vt, img)) {
+                d->last_use = D.tick;
+                g_sv.why = "stencil plane of a depth target";
+                return v;
             }
         }
     }
@@ -1113,6 +1172,8 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
             vkDestroyImageView(D.vk->device, old->view, nullptr);
             vkDestroyImage(D.vk->device, old->img, nullptr);
             vkFreeMemory(D.vk->device, old->mem, nullptr);
+            if (old->sten_img) vkDestroyImage(D.vk->device, old->sten_img, nullptr);
+            if (old->sten_mem) vkFreeMemory(D.vk->device, old->sten_mem, nullptr);
             delete old;
         });
     }
@@ -1869,6 +1930,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         for (uint32_t i = 0; i < 8; ++i)
             if (colors[i]) { dsamples = colors[i]->samples; break; }
         depth = GetTarget(D.depths, a, dfmt, w, h, true, dsamples);
+        if (depth && rs.depth.StencilValid()) depth->stencil_addr = rs.depth.stencil_write_address ? rs.depth.stencil_write_address : rs.depth.stencil_read_address;
         if (depth) {
             area_w = std::min(area_w, w);
             area_h = std::min(area_h, h);
@@ -1898,6 +1960,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             vkCmdClearDepthStencilImage(cmd, depth->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
             Barrier(cmd);
             D.depth_clears++;
+            depth->touched = ++D.depth_epoch;
         }
     }
     if (rs.raster.prim == P::RectList) {
@@ -2215,6 +2278,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     }
     D.drawn++;
     D.written_since_barrier = true;
+    if (depth) depth->touched = ++D.depth_epoch;
     for (uint32_t i = 0; i < 8; ++i)
         if (colors[i]) D.target_draws[colors[i]->addr]++;
     if (D.drawn <= 80 || D.drawn % 1500 == 0) {
