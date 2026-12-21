@@ -783,12 +783,35 @@ Target* FindDepthTarget(uint64_t addr) {
 }
 
 // The image view a T# of the draw samples, or null. `view_type` is the type the shader was built for.
+// Debug (PS4_VK_TRACE_TARGET): what the last T# resolved to, logged for every image a draw of the traced frame samples.
+struct SvInfo {
+    const char* why = "";
+    uint64_t addr = 0;
+    uint32_t w = 0, h = 0, type = 0, tile = 0;
+    int vkfmt = 0;
+} g_sv;
+bool g_trace_bind = false;
+
+VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which);
 VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which = nullptr) {
+    g_sv = SvInfo{};
+    g_sv.why = "dummy: T# not decodable or address 0";
+    VkImageView v = SampledViewImpl(b, tsharp, uses_target, which);
+    if (g_trace_bind)
+        DLOG("  bind image %d: 0x%llx %ux%u type %u tile %u fmt %d -> %s\n", (int)b.spirv_binding, (unsigned long long)g_sv.addr, g_sv.w, g_sv.h,
+             g_sv.type, g_sv.tile, g_sv.vkfmt, g_sv.why);
+    return v;
+}
+
+VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which) {
     const VkImageViewType vt = ViewTypeOf(b.view_type, b.is_array);
     *uses_target = false;
     ImageDesc img;
     if (!ps4gnm::DecodeImage(tsharp, 8, &img) || !img.valid || img.address == 0) return DummyView(vt);
     ps4gnm::SelectMipLevel(&img);
+    g_sv.addr = img.address, g_sv.w = img.width, g_sv.h = img.height, g_sv.type = (uint32_t)img.type, g_sv.tile = (uint32_t)img.tile_mode;
+    g_sv.vkfmt = (int)VkFromMtlPixelFormat(img.pixel.mtl_format);
+    g_sv.why = "dummy: not matched";
 
     // A render target of this renderer at that address.
     if (Target* t = FindColorTarget(img.address); t && !TargetStale(t)) {
@@ -832,6 +855,7 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
                 t->last_use = D.tick;
                 *uses_target = true;
                 if (which) *which = t;
+                g_sv.why = "render target";
                 return it->second;
             }
         }
@@ -858,6 +882,7 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
                 d->last_use = D.tick;
                 *uses_target = true;
                 if (which) *which = d;
+                g_sv.why = "depth target";
                 return it->second;
             }
         }
@@ -865,13 +890,17 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
 
     const VkFormat fmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
     if (fmt == VK_FORMAT_UNDEFINED || img.num_samples != 1 ||
-        !FormatOk(fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+        !FormatOk(fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) {
+        g_sv.why = "dummy: format or sample count not supported";
         return DummyView(vt);
+    }
     const ps4gnm::SurfaceDesc sd = img.ToSurfaceDesc();
     ps4gnm::SurfaceLayout lay;
     if (!ps4gnm::ComputeSurfaceLayout(sd, &lay) || lay.total_size == 0 || lay.total_size > kMaxTextureBytes ||
-        !GuestRangeOk(img.address, 1))
+        !GuestRangeOk(img.address, 1)) {
+        g_sv.why = "dummy: surface layout or size not supported";
         return DummyView(vt);
+    }
     const uint32_t levels = std::min<uint32_t>(lay.num_mips, std::max(1u, img.num_levels));
     const uint32_t layers = std::max(1u, img.num_layers);
     const bool cube = img.type == ps4gnm::ImageType::Cube;
@@ -882,7 +911,11 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
                         : cube ? (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
                         : d1 ? (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
                              : (vt == VK_IMAGE_VIEW_TYPE_2D || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
-    if (!ok_view) return DummyView(vt);
+    if (!ok_view) {
+        g_sv.why = "dummy: view type does not fit the image";
+        return DummyView(vt);
+    }
+    g_sv.why = "texture from guest memory";
 
     uint64_t key = FnvT(img.address);
     key = FnvT(img.width, key);
@@ -1727,6 +1760,12 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
 
 void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
+    {
+        static const uint64_t ta = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
+        static const long tf = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
+        g_trace_bind = ta && (long)D.presented == tf;
+        if (g_trace_bind) DLOG("bindings of draw #%llu:\n", (unsigned long long)D.drawn + 1);
+    }
     ProfScope prof_draw(kProfDraw);
     Lap lap;
     if (!SetupDraw(ctx)) return true;
