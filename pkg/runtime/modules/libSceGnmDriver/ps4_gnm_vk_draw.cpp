@@ -2421,6 +2421,9 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     ++D.presented;
     static const long dump_frame = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
     if (dump_frame > 0 && (long)D.presented == dump_frame) DumpTargets();
+    static const uint64_t trace_addr = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
+    if (trace_addr && dump_frame > 0 && (long)D.presented == dump_frame)
+        if (Target* tt = FindColorTarget(trace_addr)) TraceDraw(tt, nullptr, D.drawn, "state at the present before the traced frame");
     Target* t = FindColorTarget(addr);
     static int logged;
     if (logged++ < 6) {
