@@ -122,6 +122,8 @@ struct Tex {
     uint64_t full_frame = 0; // the presented-frame count of the last full sample hash
     uint64_t last_use = 0;
     uint64_t bytes = 0;
+    uint64_t exact = 0;       // debug (PS4_VK_TEX_CHECK): hash of every guest byte of the texture when it was uploaded
+    uint64_t exact_frame = 0; // the presented frame of that upload
     std::map<uint64_t, VkImageView> views;
 };
 
@@ -705,6 +707,15 @@ VkImageView DummyView(VkImageViewType vt) {
 
 // ---- Textures ------------------------------------------------------------------------------------------
 
+// Debug (PS4_VK_TEX_CHECK=1): a hash of every guest byte, for textures up to 64 KB. The cache above only samples, so a
+// texture changed in a few bytes can be taken as unchanged; every bind of a small texture is compared with this.
+uint64_t ExactHash(uint64_t addr, uint64_t bytes) {
+    if (!GuestRangeOk(addr, 1)) return 0;
+    bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
+    return Fnv(D.g->mem_base + addr, (size_t)bytes);
+}
+uint64_t g_tex_checked = 0, g_tex_stale = 0;
+
 uint64_t SampleHash(uint64_t addr, uint64_t bytes) {
     ProfScope prof(kProfHash, bytes);
     if (!GuestRangeOk(addr, 1)) return 0;
@@ -1143,10 +1154,31 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
                      (unsigned long long)nzb, lin.size());
         }
         D.tex_uploads++;
+        {
+            static const bool check = getenv("PS4_VK_TEX_CHECK") != nullptr;
+            if (check && lay.total_size <= 65536) {
+                t->exact = ExactHash(img.address, lay.total_size);
+                t->exact_frame = D.presented;
+            }
+        }
         slot = std::move(t);
     }
     Tex* t = slot.get();
     t->last_use = D.tick;
+    {
+        static const bool check = getenv("PS4_VK_TEX_CHECK") != nullptr;
+        if (check && t->exact) {
+            ++g_tex_checked;
+            if (ExactHash(img.address, lay.total_size) != t->exact) {
+                ++g_tex_stale;
+                static int logged_stale;
+                if (logged_stale++ < 300)
+                    DLOG("STALE texture 0x%llx %ux%u fmt %d layers %u: the guest bytes differ from the copy uploaded %llu frames ago (draw #%llu, frame %llu)\n",
+                         (unsigned long long)img.address, img.width, img.height, (int)fmt, layers,
+                         (unsigned long long)(D.presented - t->exact_frame), (unsigned long long)D.drawn + 1, (unsigned long long)D.presented);
+            }
+        }
+    }
     const uint64_t vkey = ((uint64_t)vt << 40) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ ((uint64_t)b.is_depth << 60);
     auto it = t->views.find(vkey);
     if (it == t->views.end()) {
@@ -2870,6 +2902,7 @@ void PrintDrawStats() {
     DLOG("  fast clears: %llu guest fills seen, %llu armed a CMASK, %llu targets cleared\n", (unsigned long long)D.meta_fills,
          (unsigned long long)D.meta_armed, (unsigned long long)D.meta_taken);
     DLOG("  depth/stencil clears by DB_RENDER_CONTROL: %llu\n", (unsigned long long)D.depth_clears);
+    if (g_tex_checked) DLOG("  exact texture check: %llu binds of small textures checked, %llu stale\n", (unsigned long long)g_tex_checked, (unsigned long long)g_tex_stale);
     DLOG("  compute dispatches run: %llu, words written back to guest memory: %llu\n", (unsigned long long)D.compute_runs,
          (unsigned long long)D.compute_words_back);
     DLOG("  render passes begun: %llu after another target set, %llu with none open (%llu ended by sampling a target written in the pass)\n",
