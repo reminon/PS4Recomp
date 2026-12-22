@@ -25,6 +25,7 @@ void shim_sceKernelPread(GuestContext *ctx);
 void shim_sceKernelPreadv(GuestContext *ctx);
 void shim_fcntl(GuestContext *ctx);
 void shim_open(GuestContext *ctx);
+void shim_creat(GuestContext *ctx);
 void shim_sceKernelOpen(GuestContext *ctx);
 void shim_close(GuestContext *ctx);
 void shim_sceKernelClose(GuestContext *ctx);

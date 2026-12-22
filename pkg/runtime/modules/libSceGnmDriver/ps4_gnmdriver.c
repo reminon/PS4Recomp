@@ -1065,6 +1065,25 @@ int32_t sceGnmRequestMipStatsReportAndReset(void) {
     return ORBIS_GNM_OK;
 }
 
+// SPI/SQ performance counters (sceGnmSetSpiEnableSqCounters*). The calls switch
+// shader-sequencer counters on for the GPU profiler tools (Razor). This host GPU
+// path has no such counters, so the requested state is kept and nothing is
+// sampled. Games only issue the call; they do not read a result back.
+static uint32_t g_spi_sq_counters_enable = 0;
+static uint32_t g_spi_sq_counters_unit_enable[8] = {0};
+
+int32_t sceGnmSetSpiEnableSqCounters(uint32_t enable) {
+    g_spi_sq_counters_enable = enable;
+    return ORBIS_GNM_OK;
+}
+
+int32_t sceGnmSetSpiEnableSqCountersForUnitInstance(uint32_t unit_instance, uint32_t enable) {
+    if (unit_instance < sizeof(g_spi_sq_counters_unit_enable) / sizeof(g_spi_sq_counters_unit_enable[0])) {
+        g_spi_sq_counters_unit_enable[unit_instance] = enable;
+    }
+    return ORBIS_GNM_OK;
+}
+
 // Command Buffer Processing & Submission
 static uint64_t g_submitted_frames = 0;
 
@@ -1905,6 +1924,16 @@ void shim_sceGnmDriverCaptureInProgress(GuestContext *ctx) {
 void shim_sceGnmDriverTriggerCapture(GuestContext *ctx) {
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDriverTriggerCapture();
+    SHIM_RETURN();
+}
+
+void shim_sceGnmSetSpiEnableSqCounters(GuestContext *ctx) {
+    ctx->rax = (uint64_t)(int64_t)sceGnmSetSpiEnableSqCounters((uint32_t)ctx->rdi);
+    SHIM_RETURN();
+}
+
+void shim_sceGnmSetSpiEnableSqCountersForUnitInstance(GuestContext *ctx) {
+    ctx->rax = (uint64_t)(int64_t)sceGnmSetSpiEnableSqCountersForUnitInstance((uint32_t)ctx->rdi, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 

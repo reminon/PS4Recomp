@@ -234,6 +234,8 @@ int32_t sceGnmDriverTriggerCapture(void);
 bool sceGnmIsUserPaEnabled(void);
 int32_t sceGnmDebugHardwareStatus(void);
 int32_t sceGnmSetupMipStatsReport(void);
+int32_t sceGnmSetSpiEnableSqCounters(uint32_t enable);
+int32_t sceGnmSetSpiEnableSqCountersForUnitInstance(uint32_t unit_instance, uint32_t enable);
 int32_t sceGnmDisableMipStatsReport(void);
 int32_t sceGnmRequestMipStatsReportAndReset(void);
 
@@ -329,6 +331,8 @@ void shim_sceGnmDriverTraceInProgress(GuestContext *ctx);
 void shim_sceGnmDriverCaptureInProgress(GuestContext *ctx);
 void shim_sceGnmDriverTriggerCapture(GuestContext *ctx);
 void shim_sceGnmIsUserPaEnabled(GuestContext *ctx);
+void shim_sceGnmSetSpiEnableSqCounters(GuestContext *ctx);
+void shim_sceGnmSetSpiEnableSqCountersForUnitInstance(GuestContext *ctx);
 void shim_sceGnmDebugHardwareStatus(GuestContext *ctx);
 void shim_sceGnmSetupMipStatsReport(GuestContext *ctx);
 void shim_sceGnmDisableMipStatsReport(GuestContext *ctx);

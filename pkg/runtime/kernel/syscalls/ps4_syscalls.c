@@ -657,6 +657,22 @@ void shim_open(GuestContext *ctx) {
   SHIM_RETURN();
 }
 
+// creat: open(path, O_WRONLY | O_CREAT | O_TRUNC, mode), the POSIX definition.
+// The flags are host flags, so they bypass the guest flag translation.
+void shim_creat(GuestContext *ctx) {
+  uint64_t path_addr = ctx->rdi;
+  mode_t mode = (mode_t)ctx->rsi;
+  const char *path = (const char *)(ctx->mem_base + path_addr);
+  int ret = ps4_vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+  if (ret < 0) {
+    set_guest_errno(ctx, errno);
+  }
+  printf("[ps4-sys] creat: '%s' -> fd=%d\n", path ? path : "(null)", ret);
+  fflush(stdout);
+  ctx->rax = (uint64_t)(int64_t)ret;
+  SHIM_RETURN();
+}
+
 // close
 void shim_close(GuestContext *ctx) {
   int fd = (int)ctx->rdi;
