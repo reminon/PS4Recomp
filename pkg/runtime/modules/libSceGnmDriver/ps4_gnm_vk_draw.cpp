@@ -2448,7 +2448,34 @@ void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info) {
             for (int c = 0; c < 3; ++c) img[((size_t)y * qw + x) * 3 + c] = (uint8_t)(std::min(1.f, std::max(0.f, v[c])) * 255.f + 0.5f);
         }
     const bool changed = img != last;
-    DLOG("trace draw #%llu: %s%s%s\n", (unsigned long long)n, info, dstat, changed ? " [target changed]" : "");
+    // How much this draw altered the target, at full float precision on the same eighth-size grid: texels changed, the
+    // largest change and the new mean. A blended glow pass that adds nothing shows as 0 changed.
+    static std::vector<float> prevv;
+    std::vector<float> curv((size_t)qw * qh * 3);
+    double mean[3] = {0, 0, 0};
+    for (uint32_t y = 0; y < qh; ++y)
+        for (uint32_t x = 0; x < qw; ++x) {
+            float v[4];
+            DecodeTexel(t->fmt, host + ((size_t)(y * 8) * t->w + x * 8) * bpp, v);
+            for (int c = 0; c < 3; ++c) {
+                curv[((size_t)y * qw + x) * 3 + c] = v[c];
+                mean[c] += v[c];
+            }
+        }
+    size_t nchg = 0;
+    float maxd = 0;
+    if (prevv.size() == curv.size())
+        for (size_t i = 0; i < curv.size(); i += 3) {
+            float d = std::max(std::fabs(curv[i] - prevv[i]), std::max(std::fabs(curv[i + 1] - prevv[i + 1]), std::fabs(curv[i + 2] - prevv[i + 2])));
+            if (d > 1e-4f) ++nchg;
+            maxd = std::max(maxd, d);
+        }
+    char cstat[160];
+    const double npx = (double)qw * qh;
+    snprintf(cstat, sizeof cstat, " | target mean %.3f %.3f %.3f, changed texels %zu of %zu (max change %.4f)", mean[0] / npx, mean[1] / npx,
+             mean[2] / npx, nchg, (size_t)npx, maxd);
+    prevv = std::move(curv);
+    DLOG("trace draw #%llu: %s%s%s%s\n", (unsigned long long)n, info, dstat, cstat, changed ? " [target changed]" : "");
     if (!changed || files >= 150) return;
     last = img;
     const char* dir = getenv("PS4_VK_DUMP_DIR");
