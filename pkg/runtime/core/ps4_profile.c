@@ -3,7 +3,9 @@
 
 #if defined(__ANDROID__) && defined(__aarch64__)
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <link.h>
 #include <pthread.h>

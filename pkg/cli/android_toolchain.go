@@ -93,7 +93,8 @@ func compareVersionPaths(a, b string) int {
 // The generated assembly uses ldapr (FEAT_LRCPC) and axflag (FEAT_FlagM2), so the baseline is
 // ARMv8.5-A; every device this port targets (Snapdragon 8 Gen 2 and 8 Elite) has it.
 func androidCFlags(hasAsm bool) []string {
-	flags := []string{"-march=armv8.5-a", "-fPIC"}
+	// -D_GNU_SOURCE: bionic declares the GNU extensions the runtime uses (pthread_getname_np, ...) only under it.
+	flags := []string{"-march=armv8.5-a", "-fPIC", "-D_GNU_SOURCE"}
 	if hasAsm {
 		flags = append(flags, "-DRECOMP_ARM64_ASM=1")
 	}
