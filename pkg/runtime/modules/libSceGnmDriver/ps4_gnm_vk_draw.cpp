@@ -856,13 +856,19 @@ long DebugFrame() {
 #endif
     return env;
 }
+// True while the presented frame is one of the PS4_VK_DUMP_COUNT (default 1) frames starting at DebugFrame().
+bool DebugFrameNow() {
+    static const long count = getenv("PS4_VK_DUMP_COUNT") ? std::max(1l, atol(getenv("PS4_VK_DUMP_COUNT"))) : 1;
+    const long f = DebugFrame();
+    return f > 0 && (long)D.presented >= f && (long)D.presented < f + count;
+}
 // Debug (traced frame only): an occlusion query around each draw says how many fragments survived rasterisation, the
 // depth and stencil tests and the shader's discards; 0 with a nonzero vertex count means the geometry or a discard removed it all.
 VkQueryPool g_occ = VK_NULL_HANDLE;
 uint32_t g_occ_n = 0;
 int32_t g_occ_cur = -1;      // query index recorded for the draw being built, -1 none
 int32_t g_occ_last = -1;     // query index of the last recorded draw
-constexpr uint32_t kOccMax = 512;
+constexpr uint32_t kOccMax = 2048;
 
 VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which);
 VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which = nullptr) {
@@ -1008,7 +1014,7 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         const uint32_t bpe = (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM ||
                               fmt == VK_FORMAT_B8G8R8A8_SRGB) ? 4 : fmt == VK_FORMAT_R8_UNORM ? 1 : 0;
         static std::unordered_set<uint64_t> dumped;
-        if (bpe && dumped.insert(((uint64_t)img.address << 8) ^ (uint64_t)fmt).second && dumped.size() <= 64) {
+        if (bpe && dumped.insert(((uint64_t)img.address << 8) ^ (uint64_t)fmt).second && dumped.size() <= 160) {
             std::vector<uint8_t> lin((size_t)lay.total_size);
             const size_t avail = (size_t)std::min<uint64_t>(D.g->mem_size - img.address, lay.total_size);
             ps4gnm::DetileSurface(sd, lay, D.g->mem_base + img.address, avail, lin.data(), lin.size(), 0, 1, false);
@@ -1587,6 +1593,15 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
             if (valid && ps4gnm::DecodeBuffer(v, &bd) && bd.valid && bd.size) {
                 size_bytes = bd.size;
                 ok = CopyGuest(bd.address, bd.size, 16, &sl);
+                if (ok && g_trace_bind && !compute) {
+                    // Debug (traced frame): the first 16 dwords of every guest buffer the draw reads, as floats.
+                    const float* f = (const float*)sl.host;
+                    const uint32_t n = std::min<uint32_t>(bd.size, 64) / 4;
+                    char txt[600];
+                    int o = snprintf(txt, sizeof txt, "  buffer %u: 0x%llx size %u:", i, (unsigned long long)bd.address, bd.size);
+                    for (uint32_t k = 0; k < n && o < (int)sizeof txt - 16; ++k) o += snprintf(txt + o, sizeof txt - o, " %.3g", f[k]);
+                    DLOG("%s\n", txt);
+                }
                 if (ok && b.is_written && compute && D.g && bd.address < D.g->mem_size) {
                     WriteBack wb;
                     wb.guest = bd.address;
@@ -1888,8 +1903,7 @@ void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     {
         static const uint64_t ta = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
-        const long tf = DebugFrame();
-        g_trace_bind = ta && tf > 0 && (long)D.presented == tf;
+        g_trace_bind = ta && DebugFrameNow();
         if (g_trace_bind) DLOG("bindings of draw #%llu:\n", (unsigned long long)D.drawn + 1);
         g_occ_cur = -1;
         if (g_trace_bind && g_occ_n < kOccMax) {
@@ -2386,8 +2400,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     }
     {
         static const uint64_t trace_addr = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
-        const long trace_frame = DebugFrame();
-        if (trace_addr && trace_frame > 0 && (long)D.presented == trace_frame && colors[0] && colors[0]->addr == trace_addr) {
+        if (trace_addr && DebugFrameNow() && colors[0] && colors[0]->addr == trace_addr) {
             char info[700];
             snprintf(info, sizeof info,
                      "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cmp %u clear %d/%d htile %d 0x%llx cull %d stencil %d cmp %u pass %u ref %u wmask 0x%x valid %d cullmode %u winding %u discard %d clip %d",
