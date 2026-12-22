@@ -634,7 +634,11 @@ VkImageViewType ViewTypeOf(uint32_t amd_type, bool is_array) {
     case 8: return VK_IMAGE_VIEW_TYPE_1D;
     case 12: return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
     case 10: return VK_IMAGE_VIEW_TYPE_3D;
-    case 11: return is_array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+    // The recompiler declares every cube T# in SPIR-V as an arrayed 2D image (the shader computes the face and the in-face
+    // coordinates itself, as GCN does, and passes the face as the layer), so the view must be a 2D array of the 6 faces (6 per cube
+    // of an array). A VK_IMAGE_VIEW_TYPE_CUBE view bound to that declaration is invalid and the GPU reads the layer coordinate as
+    // a cube direction. shadPS4 creates no cube views either.
+    case 11: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     case 13: case 15: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     default: return is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     }
@@ -684,12 +688,13 @@ VkImageView DummyView(VkImageViewType vt) {
     const bool cube = vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
     const bool d3 = vt == VK_IMAGE_VIEW_TYPE_3D;
     const bool d1 = vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
-    const uint32_t layers = cube ? 6 : 1;
+    // an arrayed 2D dummy has the 6 layers a cube T# is sampled with (the face is the layer)
+    const uint32_t layers = (cube || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY) ? 6 : 1;
     VkImage img;
     VkDeviceMemory mem;
     if (!CreateImage(d3 ? VK_IMAGE_TYPE_3D : d1 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {1, 1, 1}, 1,
                      layers, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                     cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, &img, &mem))
+                     layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, &img, &mem))
         return VK_NULL_HANDLE;
     VkCommandBuffer cmd = Cmd();
     EndPass(cmd);
