@@ -145,6 +145,11 @@ struct Target {
     bool stale = false;
     uint64_t last_use = 0;
     std::map<uint64_t, VkImageView> sampled_views;
+    // An 8-bit RGBA/BGRA target is created with both its UNORM and its sRGB format as view formats: the guest writes and
+    // reads the same bytes through either (the format only says whether the shader sees the sRGB curve), so one image
+    // serves both and keeps its contents when the guest switches. att_views holds the attachment views of the other format.
+    bool mutable_fmt = false;
+    std::map<VkFormat, VkImageView> att_views;
     // A depth target with a stencil plane: where the guest keeps that plane, and an R8 copy of it for the shaders that
     // sample it as a texture (a mask the scene's stencil writes made), refreshed when the target was drawn into since.
     uint64_t stencil_addr = 0;
@@ -645,8 +650,15 @@ VkImageViewType ViewTypeOf(uint32_t amd_type, bool is_array) {
 }
 
 bool CreateImage(VkImageType type, VkFormat fmt, VkExtent3D ext, uint32_t levels, uint32_t layers, VkImageUsageFlags usage,
-                 VkImageCreateFlags flags, VkImage* img, VkDeviceMemory* mem, uint32_t samples = 1) {
+                 VkImageCreateFlags flags, VkImage* img, VkDeviceMemory* mem, uint32_t samples = 1,
+                 const VkFormat* view_fmts = nullptr, uint32_t n_view_fmts = 0) {
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if (view_fmts && n_view_fmts) {
+        fl.viewFormatCount = n_view_fmts;
+        fl.pViewFormats = view_fmts;
+        ci.pNext = &fl;
+    }
     ci.flags = flags;
     ci.imageType = type;
     ci.format = fmt;
@@ -679,6 +691,31 @@ VkImageView MakeView(VkImage img, VkFormat fmt, VkImageViewType vt, uint32_t bas
     vi.subresourceRange = {aspect, base_level, levels, base_layer, layers};
     VkImageView v = VK_NULL_HANDLE;
     return vkCreateImageView(D.vk->device, &vi, nullptr, &v) == VK_SUCCESS ? v : VK_NULL_HANDLE;
+}
+
+// The 8-bit RGBA/BGRA formats come as a UNORM and an sRGB twin over the same bytes (see Target::mutable_fmt).
+bool IsTwinFormat(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+VkFormat UnormTwin(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : f == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : f;
+}
+VkFormat SrgbTwin(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : f;
+}
+bool IsSrgbFormat(VkFormat f) { return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB; }
+bool IsBgraFormat(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB; }
+// The format of the same channel order as `like` with the transfer function of `curve`.
+VkFormat TwinLike(VkFormat like, VkFormat curve) {
+    const VkFormat u = IsBgraFormat(like) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    return IsSrgbFormat(curve) ? SrgbTwin(u) : u;
+}
+// The attachment view of a target in the format a draw names (its own, or the other transfer function of the same bytes).
+VkImageView TargetViewIn(Target* t, VkFormat f) {
+    if (f == t->fmt || !t->mutable_fmt || UnormTwin(f) != UnormTwin(t->fmt)) return t->view;
+    auto it = t->att_views.find(f);
+    if (it == t->att_views.end()) it = t->att_views.emplace(f, MakeView(t->img, f, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, {}, VK_IMAGE_ASPECT_COLOR_BIT)).first;
+    return it->second ? it->second : t->view;
 }
 
 // A 1x1 (or 1x1x6) black texture of the view type, for a T# that names nothing usable.
@@ -936,16 +973,23 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         if (t->w == img.width && t->h == img.height &&
             (img.type == ps4gnm::ImageType::Color2D || img.type == ps4gnm::ImageType::Color2DMsaa) && img.num_samples == t->samples) {
             const VkFormat fmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
-            // The T# reads the bytes the target holds. A target in the other red/blue order than the T#
-            // (RGBA8 read, BGRA8 written) is viewed in its own format with red and blue exchanged.
-            const bool same = fmt == t->fmt;
-            const bool swapped = (fmt == VK_FORMAT_R8G8B8A8_UNORM && t->fmt == VK_FORMAT_B8G8R8A8_UNORM) ||
-                                 (fmt == VK_FORMAT_B8G8R8A8_UNORM && t->fmt == VK_FORMAT_R8G8B8A8_UNORM) ||
-                                 (fmt == VK_FORMAT_R8G8B8A8_SRGB && t->fmt == VK_FORMAT_B8G8R8A8_SRGB) ||
-                                 (fmt == VK_FORMAT_B8G8R8A8_SRGB && t->fmt == VK_FORMAT_R8G8B8A8_SRGB);
-            const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ ((uint64_t)swapped << 60);
+            // The T# reads the bytes the target holds. A target in the other red/blue order than the T# (RGBA8 read,
+            // BGRA8 written) is viewed in its own channel order with red and blue exchanged, and with the T#'s transfer
+            // function (sRGB or not) when the target is a mutable-format one.
+            VkFormat vfmt = t->fmt;
+            bool swapped = false, same = fmt == t->fmt;
+            if (IsTwinFormat(fmt) && IsTwinFormat(t->fmt)) {
+                const VkFormat want = TwinLike(t->fmt, fmt);
+                if (want == t->fmt || t->mutable_fmt) {
+                    vfmt = want;
+                    swapped = IsBgraFormat(fmt) != IsBgraFormat(t->fmt);
+                    same = true;
+                }
+            }
+            const uint64_t key = ((uint64_t)vt << 32) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ ((uint64_t)swapped << 60) ^
+                                 ((uint64_t)vfmt << 40);
             auto it = t->sampled_views.find(key);
-            if (it == t->sampled_views.end() && (same || swapped)) {
+            if (it == t->sampled_views.end() && same) {
                 auto comp = [&](ps4gnm::CompSwizzle sw, VkComponentSwizzle self) {
                     VkComponentSwizzle r = VkFromCompSwizzle(sw);
                     if (r == VK_COMPONENT_SWIZZLE_IDENTITY) r = self;
@@ -957,7 +1001,7 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
                 };
                 VkComponentMapping cm{comp(img.view_swizzle.r, VK_COMPONENT_SWIZZLE_R), comp(img.view_swizzle.g, VK_COMPONENT_SWIZZLE_G),
                                       comp(img.view_swizzle.b, VK_COMPONENT_SWIZZLE_B), comp(img.view_swizzle.a, VK_COMPONENT_SWIZZLE_A)};
-                VkImageView v = MakeView(t->img, t->fmt, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_COLOR_BIT);
+                VkImageView v = MakeView(t->img, vfmt, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_COLOR_BIT);
                 it = t->sampled_views.emplace(key, v).first;
                 static int logged_v;
                 if (logged_v++ < 6)
@@ -1293,13 +1337,16 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
         }
     }
     auto& slot = map[addr];
-    if (slot && (slot->fmt != fmt || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage))) {
+    // A mutable-format target is also the one of the twin format (same bytes, other transfer function).
+    const bool twin_ok = slot && slot->mutable_fmt && !depth && UnormTwin(slot->fmt) == UnormTwin(fmt);
+    if (slot && ((slot->fmt != fmt && !twin_ok) || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage))) {
         Target* old = slot.release();
         if (D.pass_open) EndPass(Cmd());
         for (auto& c : D.pass_colors) if (c == old) c = nullptr;
         if (D.pass_depth == old) D.pass_depth = nullptr;
         Defer([old] {
             for (auto& v : old->sampled_views) vkDestroyImageView(D.vk->device, v.second, nullptr);
+            for (auto& v : old->att_views) vkDestroyImageView(D.vk->device, v.second, nullptr);
             vkDestroyImageView(D.vk->device, old->view, nullptr);
             vkDestroyImage(D.vk->device, old->img, nullptr);
             vkFreeMemory(D.vk->device, old->mem, nullptr);
@@ -1316,10 +1363,16 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                   (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     auto t = std::make_unique<Target>();
-    if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, 0, &t->img, &t->mem, samples)) {
+    // An 8-bit RGBA/BGRA colour target (not a storage one) can be viewed in the twin format of its bytes.
+    const bool mut = !depth && !storage && IsTwinFormat(fmt) && FormatOk(UnormTwin(fmt), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                     FormatOk(SrgbTwin(UnormTwin(fmt)), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    const VkFormat twins[2] = {UnormTwin(fmt), SrgbTwin(UnormTwin(fmt))};
+    if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, &t->img, &t->mem, samples,
+                     mut ? twins : nullptr, mut ? 2 : 0)) {
         map.erase(addr);
         return nullptr;
     }
+    t->mutable_fmt = mut;
     t->fmt = fmt;
     t->w = w;
     t->h = h;
@@ -2357,7 +2410,10 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     }
     // ---- render pass
     std::string pkey;
-    for (uint32_t i = 0; i < 8; ++i) Put(pkey, colors[i]);
+    for (uint32_t i = 0; i < 8; ++i) {
+        Put(pkey, colors[i]);
+        Put(pkey, cfmt[i]);
+    }
     Put(pkey, depth);
     if (!D.pass_open || D.pass_key != pkey) {
         if (D.pass_open) D.pass_key_changes++;
@@ -2371,7 +2427,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         for (uint32_t i = 0; i < nc; ++i) {
             ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
             if (colors[i]) {
-                ca[i].imageView = colors[i]->view;
+                ca[i].imageView = TargetViewIn(colors[i], cfmt[i]);
                 ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                 ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
