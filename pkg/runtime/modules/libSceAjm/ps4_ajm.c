@@ -353,8 +353,8 @@ static void ajm_dump(AjmInstance *inst, const uint8_t *data, size_t bytes) {
             files[i].f = fopen(path, "wb");
             files[i].id = inst->id;
             fprintf(stderr, "[AJM] dump inst %u: codec %d format %d, %d channels, %d Hz, %d samples per frame -> %s (%s)\n", inst->id,
-                    (int)inst->codec_type, (int)inst->format, (int)inst->at9_info.channels, (int)inst->at9_info.samplingRate,
-                    (int)inst->at9_info.frameSamples, path, files[i].f ? "open" : "FAILED");
+                    (int)inst->codec_type, (int)inst->format, (int)(inst->codec_type == AJM_CODEC_MP3_DEC ? inst->mp3_channels : (uint32_t)inst->at9_info.channels), (int)(inst->codec_type == AJM_CODEC_MP3_DEC ? inst->mp3_hz : (uint32_t)inst->at9_info.samplingRate),
+                    (int)(inst->codec_type == AJM_CODEC_MP3_DEC ? 1152 : inst->at9_info.frameSamples), path, files[i].f ? "open" : "FAILED");
             if (!files[i].f) { files[i].f = (FILE *)1; return; }
             fwrite(data, 1, bytes, files[i].f);
             files[i].total = bytes;
@@ -644,6 +644,18 @@ static int32_t mp3_decode(AjmInstance *inst, uint8_t **pin, size_t *prem, AjmOut
         mp3dec_frame_info_t info;
         short pcm_frame[MINIMP3_MAX_SAMPLES_PER_FRAME];
         int in_sz = *prem > 0x7FFFFFFF ? 0x7FFFFFFF : (int)*prem;
+        // A frame is decoded only when the output has room for all of it: the decoder keeps overlap state from frame to frame,
+        // so a frame decoded and then cut short (or decoded again later) would lose samples, heard as static. The first call
+        // only reads the frame header; the input is left alone when the frame does not fit and the job ends there.
+        {
+            mp3dec_frame_info_t peek;
+            const int psamples = mp3dec_decode_frame(&inst->mp3d, *pin, in_sz, NULL, &peek);
+            if (peek.frame_bytes <= 0) break; // need more data
+            if (psamples > 0 && ajm_out_remaining(out) < (size_t)psamples * (size_t)peek.channels * ss) {
+                if (!has_mframe || frames == 0) result |= ORBIS_AJM_RESULT_NOT_ENOUGH_ROOM;
+                break;
+            }
+        }
         int samples = mp3dec_decode_frame(&inst->mp3d, *pin, in_sz, pcm_frame, &info);
         if (info.frame_bytes <= 0) break; // need more data
         size_t fb = (size_t)info.frame_bytes > *prem ? *prem : (size_t)info.frame_bytes;
@@ -659,6 +671,7 @@ static int32_t mp3_decode(AjmInstance *inst, uint8_t **pin, size_t *prem, AjmOut
         if (ajm_out_remaining(out) < bytes) {
             if (!has_mframe || frames == 0) result |= ORBIS_AJM_RESULT_NOT_ENOUGH_ROOM;
         }
+        ajm_dump(inst, inst->pcm_buffer, bytes);
         size_t written = ajm_out_write(out, inst->pcm_buffer, bytes);
         inst->total_samples += written / ((size_t)info.channels * ss);
         frames++;
