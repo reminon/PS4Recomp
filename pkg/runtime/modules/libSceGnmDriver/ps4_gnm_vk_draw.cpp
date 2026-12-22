@@ -983,6 +983,41 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
     }
     g_sv.why = "texture from guest memory";
 
+    // Debug (traced frame only): write what the shader will sample - the detiled mip 0 of every layer, once per address - as
+    // PPMs (RGBA8 shows colour, R8 shows grey; other formats are not written) so a wrong texture is visible by eye.
+    if (g_trace_bind && !d3 && !d1) {
+        const uint32_t bpe = (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM ||
+                              fmt == VK_FORMAT_B8G8R8A8_SRGB) ? 4 : fmt == VK_FORMAT_R8_UNORM ? 1 : 0;
+        static std::unordered_set<uint64_t> dumped;
+        if (bpe && dumped.insert(((uint64_t)img.address << 8) ^ (uint64_t)fmt).second && dumped.size() <= 64) {
+            std::vector<uint8_t> lin((size_t)lay.total_size);
+            const size_t avail = (size_t)std::min<uint64_t>(D.g->mem_size - img.address, lay.total_size);
+            ps4gnm::DetileSurface(sd, lay, D.g->mem_base + img.address, avail, lin.data(), lin.size(), 0, 1, false);
+            const char* dir = getenv("PS4_VK_DUMP_DIR");
+            const uint32_t w = img.width, h = img.height;
+            const uint32_t step = std::max(1u, w / 512);
+            const size_t slice = (size_t)lay.mips[0].pitch * lay.mips[0].height * bpe;
+            for (uint32_t l = 0; l < std::min(layers, 6u); ++l) {
+                if (lay.mips[0].offset + (l + 1) * slice > lin.size()) break;
+                char path[512];
+                snprintf(path, sizeof path, "%s/tex_%llx_%ux%u_f%d_l%u.ppm", dir ? dir : "/sdcard/PS4Recomp", (unsigned long long)img.address, w, h,
+                         (int)fmt, l);
+                if (FILE* f = fopen(path, "wb")) {
+                    fprintf(f, "P6\n%u %u\n255\n", w / step, h / step);
+                    const bool bgr = fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB;
+                    for (uint32_t y = 0; y < h / step; ++y)
+                        for (uint32_t x = 0; x < w / step; ++x) {
+                            const uint8_t* px = lin.data() + lay.mips[0].offset + l * slice + ((size_t)y * step * lay.mips[0].pitch + (size_t)x * step) * bpe;
+                            const uint8_t o[3] = {bpe == 1 ? px[0] : px[bgr ? 2 : 0], bpe == 1 ? px[0] : px[1], bpe == 1 ? px[0] : px[bgr ? 0 : 2]};
+                            fwrite(o, 1, 3, f);
+                        }
+                    fclose(f);
+                }
+            }
+            DLOG("  wrote tex_%llx (%ux%u fmt %d, %u layers) for the traced frame\n", (unsigned long long)img.address, w, h, (int)fmt, layers);
+        }
+    }
+
     uint64_t key = FnvT(img.address);
     key = FnvT(img.width, key);
     key = FnvT(img.height, key);
