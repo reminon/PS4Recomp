@@ -43,6 +43,9 @@ def main():
     mod_w = defaultdict(float)
     thr_w = defaultdict(float)
     hot = defaultdict(int)
+    hot_thr = defaultdict(int)
+    tid_name = {}
+    tid_w = defaultdict(float)
     window = 0
     for line in open(log, errors="replace"):
         m = re.match(r"\[ps4-prof\] window \d+ s: (\d+) samples", line)
@@ -57,10 +60,14 @@ def main():
         m = re.match(r"\[ps4-prof\] thread (\d+)\s+(\S+)\s+([\d.]+)%", line)
         if m:
             thr_w[m.group(2)] += float(m.group(3)) * window / 100
+            tid_name[int(m.group(1))] = m.group(2)
+            tid_w[int(m.group(1))] += float(m.group(3)) * window / 100
             continue
-        m = re.match(r"\[ps4-prof\] hot (\S+)\+0x([0-9a-f]+) (\d+)", line)
+        m = re.match(r"\[ps4-prof\] hot (\S+)\+0x([0-9a-f]+) (\d+)(?: t(\d+))?", line)
         if m:
             hot[(m.group(1), int(m.group(2), 16))] += int(m.group(3))
+            if m.group(4):
+                hot_thr[(int(m.group(4)), m.group(1), int(m.group(2), 16))] += int(m.group(3))
     if not total:
         print("no [ps4-prof] windows in the log")
         return 1
@@ -82,6 +89,22 @@ def main():
     print("\nhot functions (of the busiest buckets, %% of all samples):")
     for (mod, name), c in sorted(fn.items(), key=lambda x: -x[1])[:50]:
         print("  %5.1f%%  %-26s %s" % (100.0 * c / total, mod, name))
+    if hot_thr:
+        print("\nper thread (a thread id is one thread; its share of all samples, then its busiest functions):")
+        for tid, w in sorted(tid_w.items(), key=lambda x: -x[1])[:6]:
+            print("\n  thread %d %s  %5.1f%%" % (tid, tid_name.get(tid, "?"), 100 * w / total))
+            tf = defaultdict(int)
+            for (t, mod, off), c in hot_thr.items():
+                if t != tid:
+                    continue
+                if mod not in syms:
+                    tf[(mod, "(%s+0x%x)" % (mod, off & ~0xfff))] += c
+                    continue
+                addrs, names = syms[mod]
+                i = bisect.bisect_right(addrs, off) - 1
+                tf[(mod, names[i] if i >= 0 else "?")] += c
+            for (mod, name), c in sorted(tf.items(), key=lambda x: -x[1])[:10]:
+                print("    %5.1f%%  %-26s %s" % (100.0 * c / total, mod, name))
     return 0
 
 

@@ -76,6 +76,7 @@ static const Module *find_module(const ModuleList *ml, uint64_t pc) {
 
 typedef struct {
     uint64_t key; // module index << 48 | offset >> 4
+    int32_t tid;  // buckets are kept per thread
     uint32_t count;
 } Bucket;
 
@@ -129,9 +130,10 @@ static void report(uint32_t from, uint32_t to, int window_s) {
         if (!m) continue;
         const uint64_t key = ((uint64_t)mi << 48) | ((sm->pc - m->base) >> 4);
         int k = 0;
-        while (k < nb && bk[k].key != key) k++;
+        while (k < nb && (bk[k].key != key || bk[k].tid != sm->tid)) k++;
         if (k == nb) {
             bk[nb].key = key;
+            bk[nb].tid = sm->tid;
             bk[nb].count = 0;
             nb++;
         }
@@ -146,7 +148,7 @@ static void report(uint32_t from, uint32_t to, int window_s) {
     for (int i = 0; i < ntc; i++)
         fprintf(stderr, "[ps4-prof] thread %-6d %-16s %5.1f%%\n", tc[i].tid, tc[i].comm, 100.0 * tc[i].count / total);
     qsort(bk, nb, sizeof(Bucket), by_count_desc);
-    const int top = nb < 400 ? nb : 400;
+    const int top = nb < 600 ? nb : 600;
     for (int i = 0; i < top; i++) {
         const int mi = (int)(bk[i].key >> 48);
         const uint64_t off = (bk[i].key & 0xffffffffffffull) << 4;
@@ -154,8 +156,8 @@ static void report(uint32_t from, uint32_t to, int window_s) {
         // functions are named afterwards by scripts/symbolize-profile.py.
         Dl_info di;
         const char *sym = dladdr((void *)(ml->m[mi].base + off), &di) && di.dli_sname ? di.dli_sname : "";
-        fprintf(stderr, "[ps4-prof] hot %s+0x%llx %u %s\n", ml->m[mi].name, (unsigned long long)off,
-                bk[i].count, sym);
+        fprintf(stderr, "[ps4-prof] hot %s+0x%llx %u t%d %s\n", ml->m[mi].name, (unsigned long long)off,
+                bk[i].count, bk[i].tid, sym);
     }
     fprintf(stderr, "[ps4-prof] end of window\n");
     free(bk);
