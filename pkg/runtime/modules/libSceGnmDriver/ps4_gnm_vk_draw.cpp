@@ -837,6 +837,25 @@ struct SvInfo {
     int vkfmt = 0;
 } g_sv;
 bool g_trace_bind = false;
+
+#ifdef __ANDROID__
+extern "C" uint32_t ps4_pad_debug_share_count(void);
+#endif
+// Debug: the presented frame the trace and the target dump are for. PS4_VK_DUMP_FRAME names one; with PS4_VK_DEBUG_ON_SHARE set
+// (Android), the frame after the first press of the on-screen Share button is used instead.
+long DebugFrame() {
+    static const long env = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
+    static long armed = 0;
+#ifdef __ANDROID__
+    static const bool on_share = getenv("PS4_VK_DEBUG_ON_SHARE") != nullptr;
+    if (on_share && !armed && ps4_pad_debug_share_count()) {
+        armed = (long)D.presented + 1;
+        DLOG("debug capture armed: tracing presented frame %ld\n", armed);
+    }
+    if (on_share) return armed;
+#endif
+    return env;
+}
 // Debug (traced frame only): an occlusion query around each draw says how many fragments survived rasterisation, the
 // depth and stencil tests and the shader's discards; 0 with a nonzero vertex count means the geometry or a discard removed it all.
 VkQueryPool g_occ = VK_NULL_HANDLE;
@@ -1869,8 +1888,8 @@ void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     {
         static const uint64_t ta = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
-        static const long tf = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
-        g_trace_bind = ta && (long)D.presented == tf;
+        const long tf = DebugFrame();
+        g_trace_bind = ta && tf > 0 && (long)D.presented == tf;
         if (g_trace_bind) DLOG("bindings of draw #%llu:\n", (unsigned long long)D.drawn + 1);
         g_occ_cur = -1;
         if (g_trace_bind && g_occ_n < kOccMax) {
@@ -2367,8 +2386,8 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     }
     {
         static const uint64_t trace_addr = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
-        static const long trace_frame = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
-        if (trace_addr && (long)D.presented == trace_frame && colors[0] && colors[0]->addr == trace_addr) {
+        const long trace_frame = DebugFrame();
+        if (trace_addr && trace_frame > 0 && (long)D.presented == trace_frame && colors[0] && colors[0]->addr == trace_addr) {
             char info[700];
             snprintf(info, sizeof info,
                      "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cmp %u clear %d/%d htile %d 0x%llx cull %d stencil %d cmp %u pass %u ref %u wmask 0x%x valid %d cullmode %u winding %u discard %d clip %d",
@@ -2663,7 +2682,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     (void)tiling_mode;
     if (!D.ok) return false;
     ++D.presented;
-    static const long dump_frame = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
+    const long dump_frame = DebugFrame();
     if (dump_frame > 0 && (long)D.presented == dump_frame) DumpTargets();
     static const uint64_t trace_addr = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
     if (trace_addr && dump_frame > 0 && (long)D.presented == dump_frame)

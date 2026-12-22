@@ -229,7 +229,17 @@ void ps4_pad_android_motion(float wx, float wy, float wz, float ax, float ay, fl
     pthread_mutex_unlock(&g_pad_mutex);
 }
 
+// Debug: how many times the on-screen Share button was pressed. The renderer's PS4_VK_DEBUG_ON_SHARE option traces
+// the frame after a press, so a frame that shows a fault can be captured when it happens.
+static volatile uint32_t g_share_presses;
+uint32_t ps4_pad_debug_share_count(void) {
+    return g_share_presses;
+}
+
 void ps4_pad_android_virtual(int buttons, float lx, float ly, float rx, float ry, float l2, float r2) {
+    static bool share_down;
+    if ((buttons & VB_SHARE) && !share_down) g_share_presses++;
+    share_down = (buttons & VB_SHARE) != 0;
     pthread_mutex_lock(&g_pad_mutex);
     PadDevice *d = device_for(VIRTUAL_DEVICE_ID);
     ps4_pad_gc_input *in = &d->in;
