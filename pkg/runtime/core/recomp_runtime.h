@@ -42,6 +42,7 @@ bool recomp_pc_in_guest_code(uint64_t pc);
 bool recomp_spin_pause_impl(GuestContext *ctx);
 // The sleeping half of the PAUSE throttle; the bridge saves the vector registers around this call.
 void recomp_spin_pause_sleep(void);
+void recomp_spin_throttle_configure(void);
 // Guest longjmp: resumes the matching setjmp recorded by _recomp_guest_setjmp, or reports and
 // aborts when there is none.
 void shim_guest_nonlocal_jump(GuestContext *ctx);

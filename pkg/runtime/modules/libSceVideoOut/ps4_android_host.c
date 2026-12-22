@@ -412,6 +412,7 @@ static void *host_thread(void *arg) {
     mkdir(ROOT_DIR, 0775);
     start_log();
     load_env_file();
+    recomp_spin_throttle_configure(); // PS4_SPIN_SLEEP_NS / PS4_SPIN_PAUSE_STREAK from env.txt
     ps4_profile_start(); // PS4_PROFILE=<hz> in env.txt
     ps4_android_controls_start(); // the on-screen controls and the settings button
     fprintf(stderr, "[ps4-android] storage access granted, looking for a game in %s\n", ROOT_DIR);

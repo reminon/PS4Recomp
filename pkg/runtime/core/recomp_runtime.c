@@ -2123,17 +2123,19 @@ __attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 static int32_t g_spin_sleep_ns;
 static int32_t g_spin_streak_limit = 64;
 
-__attribute__((constructor)) static void recomp_spin_throttle_init(void) {
+// Reads PS4_SPIN_SLEEP_NS / PS4_SPIN_PAUSE_STREAK. It runs at load time and again from the host
+// once the Android env.txt has been read (those variables are not in the environment yet at load).
+void recomp_spin_throttle_configure(void) {
   const char *ns_env = getenv("PS4_SPIN_SLEEP_NS");
   const char *streak_env = getenv("PS4_SPIN_PAUSE_STREAK");
   g_spin_sleep_ns = ns_env ? (int32_t)atoi(ns_env) : 20000;
-  if (streak_env) g_spin_streak_limit = (int32_t)atoi(streak_env);
+  g_spin_streak_limit = streak_env ? (int32_t)atoi(streak_env) : 64;
   if (g_spin_streak_limit < 1) g_spin_streak_limit = 1;
-  if (g_spin_sleep_ns > 0) {
-    fprintf(stderr, "[recomp] guest PAUSE throttled: %d ns sleep every %d pauses\n", g_spin_sleep_ns,
-            g_spin_streak_limit);
-  }
+  fprintf(stderr, "[recomp] guest PAUSE and poll loops: %s (%d ns sleep every %d)\n",
+          g_spin_sleep_ns > 0 ? "throttled" : "not throttled", g_spin_sleep_ns, g_spin_streak_limit);
 }
+
+__attribute__((constructor)) static void recomp_spin_throttle_init(void) { recomp_spin_throttle_configure(); }
 
 __attribute__((target("general-regs-only"))) bool recomp_spin_pause_impl(GuestContext *ctx) {
   if (g_spin_sleep_ns <= 0) return false;
