@@ -1350,7 +1350,9 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
                                                                                                        : VK_POLYGON_MODE_FILL;
     rz.cullMode = rs.raster.cull_mode == MTLCullModeFront ? VK_CULL_MODE_FRONT_BIT
                   : rs.raster.cull_mode == MTLCullModeBack ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-    rz.frontFace = rs.raster.winding == MTLWindingClockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    // Debug: PS4_VK_FLIP_WINDING=1 in env.txt swaps the front face, to test whether culling removes geometry the guest draws.
+    static const bool flip_winding = getenv("PS4_VK_FLIP_WINDING") && *getenv("PS4_VK_FLIP_WINDING") != '0';
+    rz.frontFace = (rs.raster.winding == MTLWindingClockwise) != flip_winding ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rz.depthBiasEnable = rs.raster.depth_bias ? VK_TRUE : VK_FALSE;
     rz.lineWidth = 1.f;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
