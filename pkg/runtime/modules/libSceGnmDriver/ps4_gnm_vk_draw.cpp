@@ -837,6 +837,13 @@ struct SvInfo {
     int vkfmt = 0;
 } g_sv;
 bool g_trace_bind = false;
+// Debug (traced frame only): an occlusion query around each draw says how many fragments survived rasterisation, the
+// depth and stencil tests and the shader's discards; 0 with a nonzero vertex count means the geometry or a discard removed it all.
+VkQueryPool g_occ = VK_NULL_HANDLE;
+uint32_t g_occ_n = 0;
+int32_t g_occ_cur = -1;      // query index recorded for the draw being built, -1 none
+int32_t g_occ_last = -1;     // query index of the last recorded draw
+constexpr uint32_t kOccMax = 512;
 
 VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which);
 VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which = nullptr) {
@@ -1826,6 +1833,23 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         static const long tf = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
         g_trace_bind = ta && (long)D.presented == tf;
         if (g_trace_bind) DLOG("bindings of draw #%llu:\n", (unsigned long long)D.drawn + 1);
+        g_occ_cur = -1;
+        if (g_trace_bind && g_occ_n < kOccMax) {
+            if (g_occ == VK_NULL_HANDLE) {
+                VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+                qi.queryCount = kOccMax;
+                if (vkCreateQueryPool(D.vk->device, &qi, nullptr, &g_occ) != VK_SUCCESS) g_occ = VK_NULL_HANDLE;
+            }
+            if (g_occ != VK_NULL_HANDLE) {
+                VkCommandBuffer qc = Cmd();
+                if (qc) {
+                    EndPass(qc);
+                    vkCmdResetQueryPool(qc, g_occ, g_occ_n, 1);
+                    g_occ_cur = (int32_t)g_occ_n;
+                }
+            }
+        }
     }
     ProfScope prof_draw(kProfDraw);
     Lap lap;
@@ -2270,11 +2294,19 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     VkDescriptorSet sets[2] = {vso.set, pso.set};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, ps && pso.set ? 2 : 1, sets, 0, nullptr);
     if (!vbufs.empty()) vkCmdBindVertexBuffers(cmd, 0, (uint32_t)vbufs.size(), vbufs.data(), voffs.data());
+    if (g_occ_cur >= 0) vkCmdBeginQuery(cmd, g_occ, (uint32_t)g_occ_cur, 0);
     if (direct_index) {
         vkCmdBindIndexBuffer(cmd, ibuf.buf, ibuf.off, itype);
         vkCmdDrawIndexed(cmd, draw_count, args.num_instances, 0, (int32_t)voff, ioff);
     } else {
         vkCmdDraw(cmd, draw_count, args.num_instances, voff, ioff);
+    }
+    g_occ_last = -1;
+    if (g_occ_cur >= 0) {
+        vkCmdEndQuery(cmd, g_occ, (uint32_t)g_occ_cur);
+        g_occ_last = g_occ_cur;
+        g_occ_n++;
+        g_occ_cur = -1;
     }
     D.drawn++;
     D.written_since_barrier = true;
@@ -2470,10 +2502,17 @@ void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info) {
             if (d > 1e-4f) ++nchg;
             maxd = std::max(maxd, d);
         }
-    char cstat[160];
+    char cstat[220];
     const double npx = (double)qw * qh;
-    snprintf(cstat, sizeof cstat, " | target mean %.3f %.3f %.3f, changed texels %zu of %zu (max change %.4f)", mean[0] / npx, mean[1] / npx,
-             mean[2] / npx, nchg, (size_t)npx, maxd);
+    char qstat[64] = "";
+    if (g_occ != VK_NULL_HANDLE && g_occ_last >= 0) {
+        uint64_t qv = 0;
+        if (vkGetQueryPoolResults(D.vk->device, g_occ, (uint32_t)g_occ_last, 1, sizeof qv, &qv, sizeof qv,
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+            snprintf(qstat, sizeof qstat, ", fragments passed %llu", (unsigned long long)qv);
+    }
+    snprintf(cstat, sizeof cstat, " | target mean %.3f %.3f %.3f, changed texels %zu of %zu (max change %.4f)%s", mean[0] / npx, mean[1] / npx,
+             mean[2] / npx, nchg, (size_t)npx, maxd, qstat);
     prevv = std::move(curv);
     DLOG("trace draw #%llu: %s%s%s%s\n", (unsigned long long)n, info, dstat, cstat, changed ? " [target changed]" : "");
     if (!changed || files >= 150) return;
