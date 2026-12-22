@@ -713,19 +713,24 @@ uint64_t ExactHash(uint64_t addr, uint64_t bytes) {
     if (!GuestRangeOk(addr, 1)) return 0;
     bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
     const uint8_t* p = D.g->mem_base + addr;
-    uint64_t h = 0x9e3779b97f4a7c15ull ^ bytes;
+    constexpr uint64_t K = 0x9e3779b97f4a7c15ull;
+    // four independent lanes: one multiply per word would otherwise limit the speed to the latency of that multiply
+    uint64_t h[4] = {K ^ bytes, K * 3 ^ bytes, K * 5 ^ bytes, K * 7 ^ bytes};
     uint64_t i = 0;
-    for (; i + 8 <= bytes; i += 8) {
-        uint64_t v;
-        memcpy(&v, p + i, 8);
-        h = (h ^ v) * 0x9e3779b97f4a7c15ull;
-        h ^= h >> 32;
+    for (; i + 32 <= bytes; i += 32) {
+        uint64_t v[4];
+        memcpy(v, p + i, 32);
+        for (int l = 0; l < 4; ++l) {
+            h[l] = (h[l] ^ v[l]) * K;
+            h[l] ^= h[l] >> 32;
+        }
     }
-    for (; i < bytes; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
-    return h;
+    uint64_t r = h[0] ^ (h[1] * 3) ^ (h[2] * 5) ^ (h[3] * 7);
+    for (; i < bytes; ++i) r = (r ^ p[i]) * 0x100000001b3ull;
+    return r;
 }
-// Textures up to this size are hashed completely at every bind. The game writes mutable ones (lighting probes, small maps in
-// linear memory) from the CPU, sometimes between two draws, and the sampling hash took such rewrites as unchanged.
+// Textures up to this size are hashed completely once per presented frame. The game writes mutable ones (lighting probes, small maps in
+// linear memory) from the CPU, and the sampling hash took such rewrites as unchanged.
 constexpr uint64_t kExactHashBytes = 65536;
 uint64_t g_tex_checked = 0, g_tex_stale = 0;
 
@@ -1083,14 +1088,27 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
     // Past that, a texture whose cheap sample is unchanged is taken as unchanged until the next full check.
     uint64_t hash, quick = 0;
     bool have_quick = false;
-    if (lay.total_size <= kExactHashBytes) {
-        hash = ExactHash(img.address, lay.total_size);
-        quick = 0;
-        if (slot) {
-            slot->quick = 0;
-            slot->full_frame = D.presented;
+uint64_t ExactHash(uint64_t addr, uint64_t bytes) {
+    if (!GuestRangeOk(addr, 1)) return 0;
+    bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
+    const uint8_t* p = D.g->mem_base + addr;
+    constexpr uint64_t K = 0x9e3779b97f4a7c15ull;
+    // four independent lanes: one multiply per word would otherwise limit the speed to the latency of that multiply
+    uint64_t h[4] = {K ^ bytes, K * 3 ^ bytes, K * 5 ^ bytes, K * 7 ^ bytes};
+    uint64_t i = 0;
+    for (; i + 32 <= bytes; i += 32) {
+        uint64_t v[4];
+        memcpy(v, p + i, 32);
+        for (int l = 0; l < 4; ++l) {
+            h[l] = (h[l] ^ v[l]) * K;
+            h[l] ^= h[l] >> 32;
         }
-    } else if (slot && slot->hash_frame == D.presented) {
+    }
+    uint64_t r = h[0] ^ (h[1] * 3) ^ (h[2] * 5) ^ (h[3] * 7);
+    for (; i < bytes; ++i) r = (r ^ p[i]) * 0x100000001b3ull;
+    return r;
+}
+
         hash = slot->hash;
     } else if (slot) {
         quick = QuickHash(img.address, lay.total_size);
