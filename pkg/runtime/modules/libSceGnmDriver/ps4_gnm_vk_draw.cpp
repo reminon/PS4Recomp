@@ -1484,6 +1484,7 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
     }
     Put(key, rs.raster.cull_mode);
     Put(key, rs.raster.winding);
+    Put(key, (bool)(!rs.raster.clip_disabled && rs.viewports[0].height < 0));
     Put(key, rs.raster.fill_mode);
     Put(key, rs.raster.depth_clip);
     Put(key, rs.raster.depth_bias);
@@ -1527,11 +1528,16 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
                                                                                                        : VK_POLYGON_MODE_FILL;
     rz.cullMode = rs.raster.cull_mode == MTLCullModeFront ? VK_CULL_MODE_FRONT_BIT
                   : rs.raster.cull_mode == MTLCullModeBack ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-    // The decoded winding is Metal's (MTLWinding): clockwise or counter-clockwise as Metal sees the primitive. Vulkan judges the same
-    // primitive in the mirror image (its NDC has y down; the viewport here is negated to give Metal's window coordinates, which
-    // reverses the sense Vulkan reads), so the front face is the opposite one. Without this every culled draw (lights, haze, sun,
-    // light streaks) lost the faces it meant to keep; draws with culling off were unaffected. Confirmed on Journey's menu.
-    rz.frontFace = rs.raster.winding == MTLWindingClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    // The decoder gives the winding Metal needs: Metal's viewport cannot have a negative height, so for a guest viewport with a
+    // positive y scale (a negative height here) it exchanges the sense of the face (outside the clip-disabled screen-space case).
+    // This renderer's viewport is negated instead (see DrawImpl) and puts every vertex exactly where the guest's does, so the guest's
+    // own FACE bit applies unchanged in Vulkan's framebuffer coordinates: undo that exchange. Draws whose guest viewport has a
+    // negative y scale were culled the wrong way round before (P.T.'s whole fullscreen post chain, drawn with back-face culling,
+    // rasterised 0 fragments).
+    const ps4gnm::Viewport& vp0 = rs.viewports[0];
+    const bool metal_swapped = !rs.raster.clip_disabled && vp0.height < 0;
+    const bool guest_cw = (rs.raster.winding == MTLWindingClockwise) != metal_swapped;
+    rz.frontFace = guest_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rz.depthBiasEnable = rs.raster.depth_bias ? VK_TRUE : VK_FALSE;
     rz.lineWidth = 1.f;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
