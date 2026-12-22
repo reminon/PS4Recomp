@@ -2330,16 +2330,17 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         static const uint64_t trace_addr = getenv("PS4_VK_TRACE_TARGET") ? strtoull(getenv("PS4_VK_TRACE_TARGET"), nullptr, 16) : 0;
         static const long trace_frame = getenv("PS4_VK_DUMP_FRAME") ? atol(getenv("PS4_VK_DUMP_FRAME")) : 0;
         if (trace_addr && (long)D.presented == trace_frame && colors[0] && colors[0]->addr == trace_addr) {
-            char info[560];
+            char info[700];
             snprintf(info, sizeof info,
-                     "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cmp %u clear %d/%d htile %d 0x%llx cull %d stencil %d cmp %u pass %u ref %u wmask 0x%x valid %d",
+                     "vs 0x%llx ps 0x%llx %s count %u x%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f scissor %d,%d %ux%u blend %d mask 0x%x depth %d/%d cmp %u clear %d/%d htile %d 0x%llx cull %d stencil %d cmp %u pass %u ref %u wmask 0x%x valid %d cullmode %u winding %u discard %d clip %d",
                      (unsigned long long)vs_addr, (unsigned long long)ps_addr, direct_index ? "indexed" : "arrays", draw_count,
                      args.num_instances, vp.origin_x, vp.origin_y, vp.width, vp.height, vp.znear, vp.zfar, sc.offset.x, sc.offset.y,
                      sc.extent.width, sc.extent.height, (int)rs.blend[0].enable, (unsigned)rs.blend[0].write_mask, (int)rs.ds.depth_test,
                      (int)rs.ds.depth_write, (unsigned)rs.ds.depth_compare, (int)rs.depth.depth_clear_enable, (int)rs.depth.stencil_clear_enable,
                      (int)rs.depth.htile_enable, (unsigned long long)rs.depth.htile_address, (int)rs.raster.cull_front_and_back,
                      (int)rs.ds.stencil_test, (unsigned)rs.ds.front.compare, (unsigned)rs.ds.front.pass, (unsigned)rs.ds.front.reference,
-                     (unsigned)rs.ds.front.write_mask, (int)rs.depth.StencilValid());
+                     (unsigned)rs.ds.front.write_mask, (int)rs.depth.StencilValid(), (unsigned)rs.raster.cull_mode, (unsigned)rs.raster.winding,
+                     (int)rs.raster.rasterizer_discard, (int)rs.raster.depth_clip);
             TraceDraw(colors[0], depth, D.drawn, info);
         }
     }
