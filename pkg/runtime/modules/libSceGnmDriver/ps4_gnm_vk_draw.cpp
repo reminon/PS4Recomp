@@ -1538,6 +1538,14 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
     const bool metal_swapped = !rs.raster.clip_disabled && vp0.height < 0;
     const bool guest_cw = (rs.raster.winding == MTLWindingClockwise) != metal_swapped;
     rz.frontFace = guest_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    if (!metal_swapped && rz.cullMode != VK_CULL_MODE_NONE) {
+        // Draws on the path whose face sense changed (negative y scale, or clip disabled) while culling: logged per new pipeline.
+        static int changed_logged = 0;
+        if (changed_logged++ < 32)
+            fprintf(stderr, "[gnm-vk] cull on the changed path: new pipeline, clip_disabled %d, cull %s, topo %d\n",
+                    (int)rs.raster.clip_disabled,
+                    rz.cullMode == VK_CULL_MODE_BACK_BIT ? "back" : "front", (int)rs.topology);
+    }
     rz.depthBiasEnable = rs.raster.depth_bias ? VK_TRUE : VK_FALSE;
     rz.lineWidth = 1.f;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
