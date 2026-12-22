@@ -510,6 +510,10 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 					}
 				}
 				lastInst = inst
+				if fn.PollLoopHeads[inst.Address] {
+					w.WriteString(l.PollPause())
+					w.WriteByte('\n')
+				}
 				nextPC := inst.Address + uint64(inst.Inst.Len)
 				lines, err := l.LiftInstructionToBuf(inst, nextPC, fn, linesBuf[:0])
 				if err != nil {

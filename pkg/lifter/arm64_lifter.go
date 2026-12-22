@@ -462,6 +462,13 @@ func NewArm64Lifter(knownFuncs map[uint64]bool) *Arm64Lifter {
 	}
 }
 
+// PollPause returns the call that throttles a poll loop (disasm.Function.PollLoopHeads). It is the
+// call a guest PAUSE lowers to: the bridge stub keeps the guest registers and flags and sleeps
+// briefly only after a streak of calls, so a loop that waits for another thread stops burning a core.
+func (l *Arm64Lifter) PollPause() string {
+	return "    bl " + l.target.Sym("recomp_spin_pause")
+}
+
 // Clone returns an independent lifter over the same immutable known-function set, with fresh
 // per-block state. The emitter lifts one assembly chunk per clone so chunks can run in
 // parallel; labels are unique within a function, so separate clones do not collide.

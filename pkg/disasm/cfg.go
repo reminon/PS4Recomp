@@ -43,6 +43,9 @@ type Function struct {
 	// inside the function (they are caller-saved), so only then must the lifter keep the upper
 	// halves it uses as scratch registers.
 	UsesYmm bool
+	// PollLoopHeads holds the address of the first instruction of every poll loop (a tight loop
+	// that reloads a memory word until it changes, see poll_loops.go).
+	PollLoopHeads map[uint64]bool
 }
 
 // CapHitInfo records diagnostic information about a function decode that hit safety caps.
@@ -703,6 +706,7 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 	}
 
 	fn.UsesYmm = usesYmm(fn)
+	findPollLoops(fn)
 	d.analyzeBlockFlagLiveness(fn)
 	if !d.SkipFlagLiveness {
 		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
@@ -1245,6 +1249,7 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
 	fn.EndAddr = maxEnd
 
 	fn.UsesYmm = usesYmm(fn)
+	findPollLoops(fn)
 	d.analyzeBlockFlagLiveness(fn)
 	if !d.SkipFlagLiveness {
 		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
