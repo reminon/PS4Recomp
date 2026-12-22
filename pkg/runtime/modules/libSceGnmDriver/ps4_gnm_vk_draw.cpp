@@ -731,7 +731,8 @@ uint64_t ExactHash(uint64_t addr, uint64_t bytes) {
 }
 // Textures up to this size are hashed completely once per presented frame. The game writes mutable ones (lighting probes, small maps in
 // linear memory) from the CPU, and the sampling hash took such rewrites as unchanged.
-constexpr uint64_t kExactHashBytes = 65536;
+// PS4_VK_EXACT_MAX=<bytes> raises the limit (a test: a texture whose change the sampling hash misses is then found).
+const uint64_t kExactHashBytes = getenv("PS4_VK_EXACT_MAX") ? (uint64_t)strtoull(getenv("PS4_VK_EXACT_MAX"), nullptr, 0) : 65536;
 uint64_t g_tex_checked = 0, g_tex_stale = 0;
 
 uint64_t SampleHash(uint64_t addr, uint64_t bytes) {
