@@ -6,6 +6,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dlfcn.h>
 #include <errno.h>
 #include <link.h>
 #include <pthread.h>
@@ -46,14 +47,14 @@ typedef struct {
 } Module;
 
 typedef struct {
-    Module m[256];
+    Module m[4096];
     int n;
 } ModuleList;
 
 static int collect_module(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     ModuleList *ml = data;
-    for (int i = 0; i < info->dlpi_phnum && ml->n < 256; i++) {
+    for (int i = 0; i < info->dlpi_phnum && ml->n < 4096; i++) {
         const ElfW(Phdr) *p = &info->dlpi_phdr[i];
         if (p->p_type != PT_LOAD || !(p->p_flags & PF_X)) continue;
         Module *m = &ml->m[ml->n++];
@@ -148,8 +149,13 @@ static void report(uint32_t from, uint32_t to, int window_s) {
     const int top = nb < 400 ? nb : 400;
     for (int i = 0; i < top; i++) {
         const int mi = (int)(bk[i].key >> 48);
-        fprintf(stderr, "[ps4-prof] hot %s+0x%llx %u\n", ml->m[mi].name,
-                (unsigned long long)((bk[i].key & 0xffffffffffffull) << 4), bk[i].count);
+        const uint64_t off = (bk[i].key & 0xffffffffffffull) << 4;
+        // Exported symbols of system libraries (libc's memcpy, ...) are named here; the game's own
+        // functions are named afterwards by scripts/symbolize-profile.py.
+        Dl_info di;
+        const char *sym = dladdr((void *)(ml->m[mi].base + off), &di) && di.dli_sname ? di.dli_sname : "";
+        fprintf(stderr, "[ps4-prof] hot %s+0x%llx %u %s\n", ml->m[mi].name, (unsigned long long)off,
+                bk[i].count, sym);
     }
     fprintf(stderr, "[ps4-prof] end of window\n");
     free(bk);
