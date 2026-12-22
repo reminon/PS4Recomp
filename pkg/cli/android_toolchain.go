@@ -95,7 +95,7 @@ func compareVersionPaths(a, b string) int {
 func androidCFlags(hasAsm bool) []string {
 	// +aes: PCLMULQDQ is emulated with vmull_p64, which needs the polynomial-multiply (PMULL) extension.
 	// -D_GNU_SOURCE: bionic declares the GNU extensions the runtime uses (pthread_getname_np, ...) only under it.
-	flags := []string{"-march=armv8.5-a+aes", "-fPIC", "-D_GNU_SOURCE"}
+	flags := []string{"-march=armv8.5-a+aes", "-fPIC", "-Wno-unused-command-line-argument", "-D_GNU_SOURCE"}
 	if hasAsm {
 		flags = append(flags, "-DRECOMP_ARM64_ASM=1")
 	}

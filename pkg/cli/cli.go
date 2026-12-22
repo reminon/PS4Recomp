@@ -803,6 +803,10 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 		ldflags = append(ldflags, androidLDFlags(debug)...)
 		// AAudio carries the runtime's audio output and capture.
 		ldflags = append(ldflags, "-laaudio")
+		// The static libraries (FFmpeg, curl, mbedTLS, FreeType, ...) keep their symbols out of the
+		// library's dynamic table, every symbol must resolve at link time (a missing one fails the build,
+		// not the launch), and libc++ is linked in so the APK needs no libc++_shared.so.
+		ldflags = append(ldflags, "-Wl,--exclude-libs,ALL", "-Wl,--no-undefined", "-Wl,--error-limit=0", "-static-libstdc++")
 	} else if runtime.GOOS == "darwin" {
 		ldflags = append(ldflags, "-target", "arm64-apple-darwin", "-Wl,-dead_strip")
 		if !debug {
