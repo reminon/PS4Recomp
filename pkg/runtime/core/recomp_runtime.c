@@ -2122,6 +2122,7 @@ __attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 // them in, is a separate function that runs only when the throttle fires.
 static int32_t g_spin_sleep_ns;
 static int32_t g_spin_streak_limit = 64;
+static int32_t g_spin_sleep_max_ns = 200000;
 
 // Reads PS4_SPIN_SLEEP_NS / PS4_SPIN_PAUSE_STREAK. It runs at load time and again from the host
 // once the Android env.txt has been read (those variables are not in the environment yet at load).
@@ -2130,9 +2131,12 @@ void recomp_spin_throttle_configure(void) {
   const char *streak_env = getenv("PS4_SPIN_PAUSE_STREAK");
   g_spin_sleep_ns = ns_env ? (int32_t)atoi(ns_env) : 20000;
   g_spin_streak_limit = streak_env ? (int32_t)atoi(streak_env) : 64;
+  const char *max_env = getenv("PS4_SPIN_SLEEP_MAX_NS");
+  g_spin_sleep_max_ns = max_env ? (int32_t)atoi(max_env) : 200000;
   if (g_spin_streak_limit < 1) g_spin_streak_limit = 1;
-  fprintf(stderr, "[recomp] guest PAUSE and poll loops: %s (%d ns sleep every %d)\n",
-          g_spin_sleep_ns > 0 ? "throttled" : "not throttled", g_spin_sleep_ns, g_spin_streak_limit);
+  fprintf(stderr, "[recomp] guest PAUSE and poll loops: %s (%d ns sleep every %d, up to %d ns)\n",
+          g_spin_sleep_ns > 0 ? "throttled" : "not throttled", g_spin_sleep_ns, g_spin_streak_limit,
+          g_spin_sleep_max_ns);
 }
 
 __attribute__((constructor)) static void recomp_spin_throttle_init(void) { recomp_spin_throttle_configure(); }
@@ -2144,10 +2148,28 @@ __attribute__((target("general-regs-only"))) bool recomp_spin_pause_impl(GuestCo
   return true;
 }
 
+// A thread that keeps polling gets longer sleeps: each sleep that follows the previous one closely
+// doubles the delay up to PS4_SPIN_SLEEP_MAX_NS, so a long wait costs a few wake-ups per
+// millisecond and not thousands. A pause that comes after a gap (the thread did something else
+// meanwhile) starts again at the base delay.
+static _Thread_local uint64_t t_spin_last_ns;
+static _Thread_local uint32_t t_spin_level;
+
 void recomp_spin_pause_sleep(void) {
   if (g_spin_sleep_ns <= 0) return;
-  struct timespec ts = {0, g_spin_sleep_ns};
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  const uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+  if (n - t_spin_last_ns > 2000000ull) t_spin_level = 0;
+  int64_t ns = (int64_t)g_spin_sleep_ns << t_spin_level;
+  if (ns >= g_spin_sleep_max_ns) {
+    ns = g_spin_sleep_max_ns > g_spin_sleep_ns ? g_spin_sleep_max_ns : g_spin_sleep_ns;
+  } else {
+    t_spin_level++;
+  }
+  struct timespec ts = {0, (long)ns};
   nanosleep(&ts, NULL);
+  t_spin_last_ns = n + (uint64_t)ns;
 }
 
 static void host_save_for_quit(void) {

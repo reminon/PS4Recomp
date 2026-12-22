@@ -70,3 +70,17 @@ measured, not an untested setting.
   off (`PS4_SPIN_SLEEP_NS=0`).
 - Measured on one title and one scene. Other games have not been tested.
 - The gain is CPU and energy, not frame rate: the scene was already at the 60 FPS cap.
+
+## Poll loops and the sleep back-off (Android, 2026-12-22)
+
+Not every spin loop executes `PAUSE`. Journey's job and frame waits are plain load-compare-branch
+loops on one counter (`mov rcx,[rax]; cmp ecx,ebx; js`) and took about 41 % of all samples.
+`pkg/disasm/poll_loops.go` finds such loops (a short contiguous loop whose exit test compares a value
+loaded from an address the loop never changes with values it never changes) and the emitter calls the
+same throttle at their head (`Arm64Lifter.PollPause`).
+
+The first version slept a fixed 20 µs every 64 iterations. On Android that made the kernel sleep and
+futex stubs 36 % of all samples, because a long wait woke thousands of times a second. The sleep now
+backs off: each sleep that follows the previous one within 2 ms doubles the delay, up to
+`PS4_SPIN_SLEEP_MAX_NS` (default 200000); a pause after a longer gap starts again at
+`PS4_SPIN_SLEEP_NS`. The variables are read at load time and again after Android's `env.txt` is read.
