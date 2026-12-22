@@ -1088,27 +1088,15 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
     // Past that, a texture whose cheap sample is unchanged is taken as unchanged until the next full check.
     uint64_t hash, quick = 0;
     bool have_quick = false;
-uint64_t ExactHash(uint64_t addr, uint64_t bytes) {
-    if (!GuestRangeOk(addr, 1)) return 0;
-    bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
-    const uint8_t* p = D.g->mem_base + addr;
-    constexpr uint64_t K = 0x9e3779b97f4a7c15ull;
-    // four independent lanes: one multiply per word would otherwise limit the speed to the latency of that multiply
-    uint64_t h[4] = {K ^ bytes, K * 3 ^ bytes, K * 5 ^ bytes, K * 7 ^ bytes};
-    uint64_t i = 0;
-    for (; i + 32 <= bytes; i += 32) {
-        uint64_t v[4];
-        memcpy(v, p + i, 32);
-        for (int l = 0; l < 4; ++l) {
-            h[l] = (h[l] ^ v[l]) * K;
-            h[l] ^= h[l] >> 32;
+    if (lay.total_size <= kExactHashBytes) {
+        // once per presented frame: the rewrites seen so far happen between frames, and dozens of draws bind the same texture
+        if (slot && slot->hash_frame == D.presented) {
+            hash = slot->hash;
+        } else {
+            hash = ExactHash(img.address, lay.total_size);
+            if (slot) slot->full_frame = D.presented;
         }
-    }
-    uint64_t r = h[0] ^ (h[1] * 3) ^ (h[2] * 5) ^ (h[3] * 7);
-    for (; i < bytes; ++i) r = (r ^ p[i]) * 0x100000001b3ull;
-    return r;
-}
-
+    } else if (slot && slot->hash_frame == D.presented) {
         hash = slot->hash;
     } else if (slot) {
         quick = QuickHash(img.address, lay.total_size);
