@@ -3,7 +3,8 @@
 
 usage: symbolize-profile.py <ps4recomp.log> <module>=<unstripped library> [<module>=<library> ...]
 
-The library is the libps4_app.so of an out dir built with `ps4-recomp -debug` (a normal build is stripped).
+The library is the libps4_app.so of an out dir emitted and built with PS4_KEEP_SYMBOLS=1 in the environment of the CLI
+(a normal build is stripped); it is the very library that went into the APK, so the offsets of the log match it.
 <module> is its name in the log, e.g. libps4_journey.so for the Journey executable of the APK.
 """
 import bisect, glob, os, re, subprocess, sys

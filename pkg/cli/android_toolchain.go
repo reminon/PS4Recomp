@@ -104,7 +104,9 @@ func androidCFlags(hasAsm bool) []string {
 // so that the library loads on devices with 16 KiB pages as well as on 4 KiB ones.
 func androidLDFlags(debug bool) []string {
 	flags := []string{"-shared", "-Wl,--gc-sections", "-Wl,-z,max-page-size=16384"}
-	if !debug {
+	// PS4_KEEP_SYMBOLS=1 keeps the symbol table (no debug info, so the library hardly grows): scripts/symbolize-profile.py
+	// names the hot code of a PS4_PROFILE report from it.
+	if !debug && os.Getenv("PS4_KEEP_SYMBOLS") == "" {
 		flags = append(flags, "-Wl,-s")
 	}
 	return append(flags, "-llog", "-landroid", "-lvulkan", "-lcamera2ndk", "-lmediandk", "-lm", "-ldl")
