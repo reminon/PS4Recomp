@@ -1544,7 +1544,7 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
         if (changed_logged++ < 32)
             fprintf(stderr, "[gnm-vk] cull on the changed path: new pipeline, clip_disabled %d, cull %s, topo %d\n",
                     (int)rs.raster.clip_disabled,
-                    rz.cullMode == VK_CULL_MODE_BACK_BIT ? "back" : "front", (int)rs.topology);
+                    rz.cullMode == VK_CULL_MODE_BACK_BIT ? "back" : "front", (int)pd.topo);
     }
     rz.depthBiasEnable = rs.raster.depth_bias ? VK_TRUE : VK_FALSE;
     rz.lineWidth = 1.f;
