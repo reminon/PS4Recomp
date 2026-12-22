@@ -707,13 +707,26 @@ VkImageView DummyView(VkImageViewType vt) {
 
 // ---- Textures ------------------------------------------------------------------------------------------
 
-// Debug (PS4_VK_TEX_CHECK=1): a hash of every guest byte, for textures up to 64 KB. The cache above only samples, so a
-// texture changed in a few bytes can be taken as unchanged; every bind of a small texture is compared with this.
+// A hash of every guest byte (eight at a time). The sampling hashes below are cheap but can miss a change that touches only
+// a few texels; a small texture is cheap enough to hash completely, so it is.
 uint64_t ExactHash(uint64_t addr, uint64_t bytes) {
     if (!GuestRangeOk(addr, 1)) return 0;
     bytes = std::min<uint64_t>(bytes, D.g->mem_size - addr);
-    return Fnv(D.g->mem_base + addr, (size_t)bytes);
+    const uint8_t* p = D.g->mem_base + addr;
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ bytes;
+    uint64_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        h = (h ^ v) * 0x9e3779b97f4a7c15ull;
+        h ^= h >> 32;
+    }
+    for (; i < bytes; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
 }
+// Textures up to this size are hashed completely at every bind. The game writes mutable ones (lighting probes, small maps in
+// linear memory) from the CPU, sometimes between two draws, and the sampling hash took such rewrites as unchanged.
+constexpr uint64_t kExactHashBytes = 65536;
 uint64_t g_tex_checked = 0, g_tex_stale = 0;
 
 uint64_t SampleHash(uint64_t addr, uint64_t bytes) {
@@ -1070,7 +1083,14 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
     // Past that, a texture whose cheap sample is unchanged is taken as unchanged until the next full check.
     uint64_t hash, quick = 0;
     bool have_quick = false;
-    if (slot && slot->hash_frame == D.presented) {
+    if (lay.total_size <= kExactHashBytes) {
+        hash = ExactHash(img.address, lay.total_size);
+        quick = 0;
+        if (slot) {
+            slot->quick = 0;
+            slot->full_frame = D.presented;
+        }
+    } else if (slot && slot->hash_frame == D.presented) {
         hash = slot->hash;
     } else if (slot) {
         quick = QuickHash(img.address, lay.total_size);
