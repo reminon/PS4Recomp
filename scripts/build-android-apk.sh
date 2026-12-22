@@ -146,9 +146,18 @@ MANIFEST
 # compressed, and 16 KiB aligned (zipalign -P 16), so the system maps it from the APK.
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" --manifest "$work/AndroidManifest.xml" \
     --min-sdk-version 33 --target-sdk-version 33 --version-code 1 --version-name 1.0
+# The libraries go into the APK stripped: a build kept with its symbols (PS4_KEEP_SYMBOLS=1, for the
+# profiler's symbolizer) carries a symbol table for every recompiled function, and the libraries are
+# stored uncompressed. The unstripped originals stay in the out directories.
+strip_tool="$(ls "$sdk"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | sort -V | tail -n 1)"
+[ -x "$strip_tool" ] || { echo "llvm-strip not found under $sdk/ndk" >&2; exit 1; }
+mkdir -p "$work/stripped"
+"$strip_tool" --strip-all -o "$work/stripped/libps4_app.so" "$lib"
+lib="$work/stripped/libps4_app.so"
 extra_libs=()
 for ((i = 0; i < ${#exe_names[@]}; i++)); do
-    extra_libs+=("${exe_names[$i]}" "${exe_dirs[$i]}/libps4_app.so")
+    "$strip_tool" --strip-all -o "$work/stripped/libps4_${exe_names[$i]}.so" "${exe_dirs[$i]}/libps4_app.so"
+    extra_libs+=("${exe_names[$i]}" "$work/stripped/libps4_${exe_names[$i]}.so")
 done
 python3 -I - "$work/base.apk" "$work/dex/classes.dex" "$lib" "$work/unaligned.apk" ${extra_libs[@]+"${extra_libs[@]}"} <<'PY'
 import sys, zipfile
