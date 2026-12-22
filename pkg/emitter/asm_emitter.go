@@ -769,7 +769,8 @@ static void *guest_main(void *p) {
     return NULL;
 }
 
-int main(int argc, char **argv) {
+// The library entry stays exported although the code is built with hidden visibility.
+__attribute__((visibility("default"))) int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     static GuestMainArgs args;

@@ -852,7 +852,13 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 
 	fmt.Fprintf(&sb, "ldflags = %s\n\n", ninjaShellArgs(ldflags))
 	sb.WriteString("rule link_bin\n")
-	fmt.Fprintf(&sb, "  command = %s $in $ldflags -o $out\n", cc)
+	// Some runtime modules are C++ (zlib, NGS2, AvPlayer): link with the C++ driver on Android so
+	// libc++ comes along.
+	linker := cc
+	if !tgt.IsMachO() {
+		linker = cxx
+	}
+	fmt.Fprintf(&sb, "  command = %s $in $ldflags -o $out\n", linker)
 	sb.WriteString("  description = LINK $out\n\n")
 
 	var objFiles []string

@@ -14,6 +14,7 @@
 // original files (dup2 closes the last write end of each pipe), the drain threads empty their
 // pipes, see EOF and finish. It only uses async-signal-safe calls, so crash handlers and a
 // SIGABRT handler call it first. PS4_SYNC_LOG=1 keeps direct writes.
+#include <execinfo.h>
 #include "ps4_log.h"
 #include "ps4_platform.h"
 
@@ -105,6 +106,15 @@ void ps4_log_redirect_to_fd(int fd) {
 }
 
 static void log_abort_handler(int sig, siginfo_t *si, void *uc) {
+  // Where the abort happened (a failed check in the C library, an assert): the frames go to the
+  // log before anything else, with the module and offset of each, which addr2line resolves.
+  {
+    static const char head[] = "[ps4-abort] SIGABRT, backtrace of the aborting thread:\n";
+    (void)!write(STDERR_FILENO, head, sizeof head - 1);
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+  }
   ps4_log_drain_sync(1.0);
   const struct sigaction *old = &g_old_abort;
   if (old->sa_flags & SA_SIGINFO) {
