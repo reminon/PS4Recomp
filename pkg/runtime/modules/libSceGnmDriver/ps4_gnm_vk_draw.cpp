@@ -144,6 +144,8 @@ struct Target {
     uint64_t addr = 0;
     bool depth = false;
     bool storage = false; // also a storage image (a compute shader writes it)
+    uint32_t layers = 1;  // array layers (6 per cube) of a storage image a compute shader writes, or the depth of a volume
+    bool volume = false;  // a 3D image (a compute shader writes a volume texture)
     // The GPU never writes the guest memory behind a target, so a change of that memory since the target was last drawn
     // into means the guest reused it (a texture streamed over a transient target): the image is stale for sampling.
     uint64_t base_hash = 0;    // QuickHash of the guest bytes behind the target when it was last drawn into
@@ -1006,8 +1008,14 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
             DLOG("sampling 0x%llx %ux%u type %u samples %u fmt %d: target is %ux%u x%u fmt %d\n", (unsigned long long)img.address, img.width,
                  img.height, (unsigned)img.type, img.num_samples, (int)VkFromMtlPixelFormat(img.pixel.mtl_format), t->w, t->h, t->samples,
                  (int)t->fmt);
-        if (t->w == img.width && t->h == img.height &&
-            (img.type == ps4gnm::ImageType::Color2D || img.type == ps4gnm::ImageType::Color2DMsaa) && img.num_samples == t->samples) {
+        // A layered target (written by a compute shader) is read as the kind of image it is: 2D array, cube or volume.
+        bool kind_ok = (img.type == ps4gnm::ImageType::Color2D || img.type == ps4gnm::ImageType::Color2DMsaa) && t->layers == 1;
+        if (t->layers > 1) {
+            using IT = ps4gnm::ImageType;
+            if (t->volume) kind_ok = img.type == IT::Color3D && img.depth == t->layers;
+            else kind_ok = (img.type == IT::Cube || img.type == IT::Color2DArray) && img.num_layers == t->layers;
+        }
+        if (t->w == img.width && t->h == img.height && kind_ok && img.num_samples == t->samples) {
             const VkFormat fmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
             // The T# reads the bytes the target holds. A target in the other red/blue order than the T# (RGBA8 read,
             // BGRA8 written) is viewed in its own channel order with red and blue exchanged, and with the T#'s transfer
@@ -1037,7 +1045,7 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
                 };
                 VkComponentMapping cm{comp(img.view_swizzle.r, VK_COMPONENT_SWIZZLE_R), comp(img.view_swizzle.g, VK_COMPONENT_SWIZZLE_G),
                                       comp(img.view_swizzle.b, VK_COMPONENT_SWIZZLE_B), comp(img.view_swizzle.a, VK_COMPONENT_SWIZZLE_A)};
-                VkImageView v = MakeView(t->img, vfmt, vt, 0, 1, 0, 1, cm, VK_IMAGE_ASPECT_COLOR_BIT);
+                VkImageView v = MakeView(t->img, vfmt, vt, 0, 1, 0, t->volume ? 1 : t->layers, cm, VK_IMAGE_ASPECT_COLOR_BIT);
                 it = t->sampled_views.emplace(key, v).first;
                 static int logged_v;
                 if (logged_v++ < 6)
@@ -1356,9 +1364,11 @@ VkSampler GetSampler(const uint32_t ss[4], bool have, bool depth) {
 // ---- Render targets --------------------------------------------------------------------------------------
 
 Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, uint64_t addr, VkFormat fmt, uint32_t w, uint32_t h,
-                  bool depth, uint32_t samples = 1, bool storage = false) {
+                  bool depth, uint32_t samples = 1, bool storage = false, uint32_t layers = 1, bool volume = false) {
     if (!w || !h || fmt == VK_FORMAT_UNDEFINED) return nullptr;
     if (storage && (depth || !FormatOk(fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))) return nullptr;
+    if (!storage) layers = 1, volume = false;
+    if (layers < 1) layers = 1;
     {
         // the sample count the device can do for this kind of attachment (and sample from a shader)
         const VkSampleCountFlags ok = (depth ? D.vk->props.limits.framebufferDepthSampleCounts
@@ -1375,7 +1385,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     auto& slot = map[addr];
     // A mutable-format target is also the one of the twin format (same bytes, other transfer function).
     const bool twin_ok = slot && slot->mutable_fmt && !depth && UnormTwin(slot->fmt) == UnormTwin(fmt);
-    if (slot && ((slot->fmt != fmt && !twin_ok) || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage))) {
+    if (slot && ((slot->fmt != fmt && !twin_ok) || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage) || slot->layers != layers || slot->volume != volume)) {
         Target* old = slot.release();
         if (D.pass_open) EndPass(Cmd());
         for (auto& c : D.pass_colors) if (c == old) c = nullptr;
@@ -1404,7 +1414,8 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     const bool mut = !no_twin && !depth && !storage && IsTwinFormat(fmt) && FormatOk(UnormTwin(fmt), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
                      FormatOk(SrgbTwin(UnormTwin(fmt)), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
     const VkFormat twins[2] = {UnormTwin(fmt), SrgbTwin(UnormTwin(fmt))};
-    if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, &t->img, &t->mem, samples,
+    if (!CreateImage(volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, fmt, {w, h, volume ? layers : 1}, 1, volume ? 1 : layers, use,
+                     mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, &t->img, &t->mem, samples,
                      mut ? twins : nullptr, mut ? 2 : 0)) {
         map.erase(addr);
         return nullptr;
@@ -1417,12 +1428,15 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     t->addr = addr;
     t->depth = depth;
     t->storage = storage;
-    t->view = MakeView(t->img, fmt, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, {}, AspectOf(fmt));
+    t->layers = layers;
+    t->volume = volume;
+    t->view = MakeView(t->img, fmt, volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, {}, AspectOf(fmt));
     VkCommandBuffer cmd = Cmd();
     EndPass(cmd);
     const VkImageAspectFlags asp = AspectOf(fmt);
-    ImgBarrier(cmd, t->img, asp, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    const VkImageSubresourceRange rg{asp, 0, 1, 0, 1};
+    const uint32_t array_layers = volume ? 1 : layers;
+    ImgBarrier(cmd, t->img, asp, 1, array_layers, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    const VkImageSubresourceRange rg{asp, 0, 1, 0, array_layers};
     if (depth) {
         VkClearDepthStencilValue z{1.f, 0};
         vkCmdClearDepthStencilImage(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
@@ -1829,24 +1843,51 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
         if (b.is_storage) {
             // A compute shader's output image: a render-target-like image at the T#'s address, so that the draws
             // that sample that address read what the shader wrote.
+            // 2D, 2D array, cube (6 layers per cube, declared as an arrayed 2D image by the recompiler) and 3D images are
+            // supported; the view covers every layer.
             ImageDesc img;
-            if (b.num_bindings > 1 || !gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), ts) || !ps4gnm::DecodeImage(ts, 8, &img) ||
-                !img.valid || img.address == 0 || img.type != ps4gnm::ImageType::Color2D || img.num_samples != 1) {
-                NoteSkip(kSkipStorage, "storage image kind", s->code_addr);
+            if (!gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), ts) || !ps4gnm::DecodeImage(ts, 8, &img) || !img.valid ||
+                img.address == 0 || img.num_samples != 1) {
+                NoteSkip(kSkipStorage, "storage image: no valid T#", s->code_addr);
                 return false;
             }
-            Target* t = GetTarget(D.colors, img.address, VkFromMtlPixelFormat(img.pixel.mtl_format), img.width, img.height, false, 1, true);
+            ps4gnm::SelectMipLevel(&img);
+            using IT = ps4gnm::ImageType;
+            const bool vol = img.type == IT::Color3D;
+            uint32_t layers = 1;
+            if (vol) layers = std::max(1u, img.depth);
+            else if (img.type == IT::Cube || img.type == IT::Color2DArray) layers = std::max(1u, img.num_layers);
+            else if (img.type != IT::Color2D) {
+                NoteSkip(kSkipStorage, "storage image kind", (uint64_t)img.type);
+                return false;
+            }
+            const VkFormat sfmt = VkFromMtlPixelFormat(img.pixel.mtl_format);
+            Target* t = GetTarget(D.colors, img.address, sfmt, img.width, img.height, false, 1, true, layers, vol);
             if (!t) {
                 NoteSkip(kSkipStorage, "storage image target", s->code_addr);
                 return false;
             }
             t->last_use = D.tick;
+            VkImageView sv = t->view;
+            if (t->layers > 1 && !t->volume) {
+                const uint64_t key = (1ull << 63) | ((uint64_t)ViewTypeOf(b.view_type, b.is_array) << 32);
+                auto it = t->sampled_views.find(key);
+                if (it == t->sampled_views.end())
+                    it = t->sampled_views.emplace(key, MakeView(t->img, t->fmt, ViewTypeOf(b.view_type, b.is_array), 0, 1, 0, t->layers, {},
+                                                               VK_IMAGE_ASPECT_COLOR_BIT)).first;
+                sv = it->second;
+            }
+            if (!sv) {
+                NoteSkip(kSkipStorage, "storage image view", s->code_addr);
+                return false;
+            }
+            const uint32_t nb = std::max(1u, b.num_bindings);
             const size_t first = iinfo.size();
-            iinfo.push_back({VK_NULL_HANDLE, t->view, VK_IMAGE_LAYOUT_GENERAL});
+            for (uint32_t k = 0; k < nb; ++k) iinfo.push_back({VK_NULL_HANDLE, sv, VK_IMAGE_LAYOUT_GENERAL});
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = out->set;
             w.dstBinding = b.spirv_binding;
-            w.descriptorCount = 1;
+            w.descriptorCount = nb;
             w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             w.pImageInfo = &iinfo[first];
             writes.push_back(w);
