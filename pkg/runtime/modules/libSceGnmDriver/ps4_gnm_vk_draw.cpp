@@ -1364,7 +1364,8 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
                                   (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     auto t = std::make_unique<Target>();
     // An 8-bit RGBA/BGRA colour target (not a storage one) can be viewed in the twin format of its bytes.
-    const bool mut = !depth && !storage && IsTwinFormat(fmt) && FormatOk(UnormTwin(fmt), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+    static const bool no_twin = getenv("PS4_VK_NO_TWIN_FORMATS") != nullptr;
+    const bool mut = !no_twin && !depth && !storage && IsTwinFormat(fmt) && FormatOk(UnormTwin(fmt), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
                      FormatOk(SrgbTwin(UnormTwin(fmt)), VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
     const VkFormat twins[2] = {UnormTwin(fmt), SrgbTwin(UnormTwin(fmt))};
     if (!CreateImage(VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1, use, mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, &t->img, &t->mem, samples,

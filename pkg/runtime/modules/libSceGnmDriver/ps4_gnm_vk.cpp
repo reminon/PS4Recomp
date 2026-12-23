@@ -492,7 +492,8 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, u
     // rings alike: the CP executes every ring in submission order on one thread and suspends a ring at a wait on
     // another queue's label, so a ring's dispatch is recorded after the work it waited for, like a draw. The rest
     // (indirect dispatches, programs the translator cannot handle) is skipped and said so.
-    if (R.enabled.load(std::memory_order_acquire) && indirect == 0 && regs && vkr::DispatchImpl(ctx, regs, x, y, z)) return;
+    static const bool graphics_only = getenv("PS4_VK_NO_ASYNC_COMPUTE") != nullptr;
+    if (R.enabled.load(std::memory_order_acquire) && indirect == 0 && (queue == 0 || !graphics_only) && regs && vkr::DispatchImpl(ctx, regs, x, y, z)) return;
     static std::atomic<bool> logged{false};
     NoteSkipOnce(logged, "Dispatch");
     // Which compute programs the game runs, so that the ones that matter can be implemented: each distinct program
