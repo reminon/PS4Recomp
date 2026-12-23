@@ -203,6 +203,10 @@ static void NoteGpuFenceData(GuestContext *ctx, uint64_t addr, uint32_t data_sel
 // Make all encoded GPU work complete before the CPU can observe a fence.
 static std::atomic<uint64_t> g_sync_counts[8];
 static const char *const kSyncNames[8] = {"eop", "release_mem", "eos", "write_data", "dma", "ce_dump", "cond_exec", "other"};
+// Why the open GPU command buffer was committed outside SyncGpu (statistics): index into kFlushNames.
+static std::atomic<uint64_t> g_flush_counts[8];
+static const char *const kFlushNames[8] = {"wait_reg_mem", "gfx_wait_suspend", "gfx_queue_end", "watchdog_resume", "compute_suspended", "compute_commit", "gpu_idle", "other"};
+static void CountFlush(int idx) { g_flush_counts[idx & 7]++; }
 static void SyncGpu(int reason = 7) {
     if ((reason & 7) <= 3) ps4draw::NoteGpuFence();
     if (ps4draw::HasPendingWork()) {
@@ -220,7 +224,9 @@ struct CpTimer {
 extern "C" void ps4_gnm_print_sync_stats(void) {
     fprintf(stderr, "[ps4-gnm] GPU syncs by reason:");
     for (int i = 0; i < 8; i++) fprintf(stderr, " %s=%llu", kSyncNames[i], (unsigned long long)g_sync_counts[i].exchange(0));
-    fprintf(stderr, "\n");
+    fprintf(stderr, "\n[ps4-gnm] other GPU commits:");
+    for (int i = 0; i < 8; i++) fprintf(stderr, " %s=%llu", kFlushNames[i], (unsigned long long)g_flush_counts[i].exchange(0));
+    fprintf(stderr, " (counts since the last print)\n");
 }
 
 static void RaiseInterrupt(uint32_t irq_id, const char *src) {
@@ -533,6 +539,7 @@ static bool HandleWaitRegMem(GuestContext *ctx, const uint32_t *p, uint32_t payl
     }
     if (ps4draw::HasPendingWork()) {
         // the value may be produced by GPU work encoded earlier: drain and re-check
+        CountFlush(0);
         ps4draw::Flush(true);
         v = __atomic_load_n(src, __ATOMIC_SEQ_CST) & mask;
         ok = WaitSatisfied(function, v, ref);
@@ -1553,7 +1560,7 @@ static void RunGfxQueue(bool force) {
                 StartGfxWatchdog();
             }
             // let the work before the wait reach the GPU
-            if (ps4draw::HasPendingWork()) ps4draw::Flush(false);
+            if (ps4draw::HasPendingWork()) { CountFlush(1); ps4draw::Flush(false); }
             return;
         }
         g_gfx.suspended_at = 0;
@@ -1563,7 +1570,7 @@ static void RunGfxQueue(bool force) {
         g_gfx.active = false;
     }
     // Commit whatever is still open (no wait: the next fence waits).
-    if (ps4draw::HasPendingWork()) ps4draw::Flush(false);
+    if (ps4draw::HasPendingWork()) { CountFlush(2); ps4draw::Flush(false); }
 }
 
 // Continues a suspended graphics queue if its wait is satisfied now (or timed out).
@@ -1604,7 +1611,7 @@ static void PumpQueues() {
     }
     // commit what the queues that continued encoded (nothing new otherwise: the watchdog calls
     // this every millisecond while a queue waits)
-    if (g_queue_progress != start && ps4draw::HasPendingWork()) ps4draw::Flush(false);
+    if (g_queue_progress != start && ps4draw::HasPendingWork()) { CountFlush(3); ps4draw::Flush(false); }
 }
 
 // Exit handler (registered by StartGfxWatchdog, after the static objects the thread uses were
@@ -1721,8 +1728,8 @@ int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t 
         // plus the encoder jobs queued before the release);
         // a queue that now waits for another one commits now (what it waits for may be in it)
         if (ps4draw::HasPendingWork()) {
-            if (q.Suspended()) ps4draw::Flush(false);
-            else ps4draw::FlushCompute();
+            if (q.Suspended()) { CountFlush(4); ps4draw::Flush(false); }
+            else { CountFlush(5); ps4draw::FlushCompute(); }
         }
         PumpQueues();
         ps4draw::WaitKernelCompiles();
@@ -1827,6 +1834,7 @@ int ps4_gnm_metal_debug_release_gpu(void) {
 
 void ps4_gnm_metal_wait_gpu_idle(void) {
     std::scoped_lock lock(g_state.mutex);
+    CountFlush(6);
     ps4draw::Flush(true);
 }
 

@@ -56,6 +56,8 @@
 
 #define DLOG(...) fprintf(stderr, "[gnm-vk] " __VA_ARGS__)
 
+extern "C" void ps4_gnm_print_sync_stats(void);
+
 namespace ps4draw {
 extern std::atomic<uint64_t> g_vk_skipped_work; // ps4_gnm_vk.cpp
 namespace vkr {
@@ -452,9 +454,9 @@ void ImgBarrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, uin
                          nullptr, 1, &b);
 }
 
-// Why render passes end (debug statistics): the callers name the reason, 0 is "other".
+// Why render passes end (debug statistics): the callers name the reason, 0 is the submit of the command buffer.
 constexpr int kEndReasons = 13;
-const char* const kEndName[kEndReasons] = {"other", "dummy image creation", "stencil copy", "texture upload", "target (re)creation",
+const char* const kEndName[kEndReasons] = {"command buffer submit", "dummy image creation", "stencil copy", "texture upload", "target (re)creation",
                                            "compute dispatch", "debug capture", "resolve", "depth clear", "sampling a target written in the pass",
                                            "fast clear", "other target set", "present or readback"};
 uint64_t g_end_why[kEndReasons] = {};
@@ -2155,6 +2157,7 @@ std::vector<uint32_t> ExpandIndices(const std::vector<uint32_t>& src, ps4gnm::Pr
 
 void OnBeforeSubmit(VkCommandBuffer cmd) {
     if (D.pass_open && D.vk) {
+        g_end_why[0]++;
         D.vk->cmd_end_rendering(cmd);
         D.pass_open = false;
         D.pass_key.clear();
@@ -3302,6 +3305,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
 }
 
 void PrintDrawStats() {
+    ps4_gnm_print_sync_stats();
     DLOG("draw stats: %llu draws, %llu drawn, %llu resolves, %llu passes, %llu texture uploads; skipped:", (unsigned long long)D.draws,
          (unsigned long long)D.drawn, (unsigned long long)D.resolves, (unsigned long long)D.passes, (unsigned long long)D.tex_uploads);
     bool any = false;
