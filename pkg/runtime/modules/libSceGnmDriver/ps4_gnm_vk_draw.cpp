@@ -66,7 +66,7 @@ using ps4gnm::ImageDesc;
 using ps4gnm::RenderState;
 using ps4gnm::SamplerDesc;
 
-constexpr uint32_t kPushBinding = 200;      // the push block's binding in each stage's set
+constexpr uint32_t kPushBinding = 200;      // default of Shader::push_binding
 constexpr VkDeviceSize kAlign = 256;        // arena offsets (storage buffer offset alignment <= 256)
 constexpr VkDeviceSize kChunk = 32u << 20;  // arena chunk size
 constexpr uint64_t kMaxBufferCopy = 64u << 20;
@@ -105,6 +105,7 @@ struct Shader {
     VkShaderModule mod = VK_NULL_HANDLE;
     std::string entry = "main";
     bool has_push = false;
+    uint32_t push_binding = kPushBinding; // the push block's binding: just above the shader's other bindings
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     std::vector<gcn_vertex_attrib> attrs;
     std::vector<gcn_buffer_binding> bufs;
@@ -337,6 +338,24 @@ void ReleaseChunk(Chunk& c) {
 
 // The frame of the open command buffer: when that has been submitted since, its resources go to
 // the completion of its submission and a new frame starts.
+// Descriptor pools of finished frames, reset and kept for the next frames: creating one takes about 1.7 ms on Adreno, and a
+// draw-heavy frame sequence made one per few draws (it was ~90% of the time of a draw call). Filled by the completion thread.
+std::mutex g_pool_mu;
+std::vector<VkDescriptorPool> g_free_pools;
+constexpr size_t kMaxFreePools = 16;
+
+void RecyclePool(VkDescriptorPool p) {
+    vkResetDescriptorPool(D.vk->device, p, 0);
+    {
+        std::lock_guard<std::mutex> l(g_pool_mu);
+        if (g_free_pools.size() < kMaxFreePools) {
+            g_free_pools.push_back(p);
+            return;
+        }
+    }
+    vkDestroyDescriptorPool(D.vk->device, p, nullptr);
+}
+
 Frame& CurFrame() {
     Cmd();
     const uint64_t v = OpenValue();
@@ -345,7 +364,7 @@ Frame& CurFrame() {
             auto fr = std::make_shared<Frame>(std::move(D.frame));
             ps4draw::AfterGpu([fr] {
                 for (auto& f : fr->dtors) f();
-                for (auto& p : fr->pools) vkDestroyDescriptorPool(D.vk->device, p, nullptr);
+                for (auto& p : fr->pools) RecyclePool(p);
                 for (auto& c : fr->chunks) ReleaseChunk(c);
             });
         }
@@ -454,9 +473,9 @@ bool FormatOk(VkFormat f, VkFormatFeatureFlags need) {
 
 // ---- SPIR-V patching --------------------------------------------------------------------------------
 
-// The push constant block becomes a storage buffer at (set, kPushBinding); every descriptor set
+// The push constant block becomes a storage buffer at (set, push_binding); every descriptor set
 // decoration becomes `set`. Returns false if the module is not a valid SPIR-V stream.
-bool PatchSpirv(std::vector<uint32_t>& w, uint32_t set, bool* has_push, std::string* entry) {
+bool PatchSpirv(std::vector<uint32_t>& w, uint32_t set, uint32_t push_binding, bool* has_push, std::string* entry) {
     if (w.size() < 6 || w[0] != 0x07230203u) return false;
     constexpr uint32_t kOpEntryPoint = 15, kOpTypePointer = 32, kOpVariable = 59, kOpDecorate = 71, kOpMemberDecorate = 72;
     constexpr uint32_t kDescriptorSet = 34, kPushConstant = 9, kStorageBuffer = 12;
@@ -483,7 +502,7 @@ bool PatchSpirv(std::vector<uint32_t>& w, uint32_t set, bool* has_push, std::str
     }
     if (*has_push) {
         const uint32_t ins[8] = {(4u << 16) | kOpDecorate, push_var, kDescriptorSet, set,
-                                 (4u << 16) | kOpDecorate, push_var, 33u /*Binding*/, kPushBinding};
+                                 (4u << 16) | kOpDecorate, push_var, 33u /*Binding*/, push_binding};
         if (!insert_at) return false;
         w.insert(w.begin() + (ptrdiff_t)insert_at, ins, ins + 8);
     }
@@ -513,7 +532,7 @@ bool BuildStageLayout(Shader& s, VkShaderStageFlags stage) {
         b.push_back({x.spirv_binding, x.is_storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                      std::max(1u, x.num_bindings), stage, nullptr});
     for (const auto& x : s.smps) b.push_back({x.spirv_binding, VK_DESCRIPTOR_TYPE_SAMPLER, 1, stage, nullptr});
-    if (s.has_push) b.push_back({kPushBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr});
+    if (s.has_push) b.push_back({s.push_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr});
     VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     ci.bindingCount = (uint32_t)b.size();
     ci.pBindings = b.data();
@@ -554,7 +573,13 @@ Shader* MakeShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64_t
     } else {
         std::vector<uint32_t> w(sp, sp + nw);
         s->entry.clear();
-        if (!PatchSpirv(w, hw == GCN_HW_PS ? 1u : 0u, &s->has_push, &s->entry)) {
+        // Some drivers (Adreno) size a descriptor set by its highest binding number, so the push block takes the first free one.
+        uint32_t next = 0;
+        for (const auto& x : s->bufs) next = std::max(next, x.spirv_binding + 1);
+        for (const auto& x : s->imgs) next = std::max(next, x.spirv_binding + std::max(1u, x.num_bindings));
+        for (const auto& x : s->smps) next = std::max(next, x.spirv_binding + 1);
+        s->push_binding = next;
+        if (!PatchSpirv(w, hw == GCN_HW_PS ? 1u : 0u, s->push_binding, &s->has_push, &s->entry)) {
             s->why = "invalid SPIR-V";
         } else {
             VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -636,38 +661,75 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
     // MakeShader returns an unowned pointer: own it now
     vec.emplace_back(s);
     static int logged;
-    if (logged++ < 64)
-        DLOG("shader 0x%llx hw %u: %u buffers %u images %u samplers %u attributes, %s%s\n", (unsigned long long)code_addr, (unsigned)hw,
-             s->info.num_buffers, s->info.num_images, s->info.num_samplers, s->info.num_vertex_attribs,
-             s->usable ? "ok" : "UNUSABLE: ", s->usable ? "" : s->why);
+    if (logged++ < 64) {
+        uint32_t max_binding = s->push_binding, descs = 1;
+        for (const auto& x : s->bufs) max_binding = std::max(max_binding, x.spirv_binding), ++descs;
+        for (const auto& x : s->imgs)
+            max_binding = std::max(max_binding, x.spirv_binding + std::max(1u, x.num_bindings) - 1), descs += std::max(1u, x.num_bindings);
+        for (const auto& x : s->smps) max_binding = std::max(max_binding, x.spirv_binding), ++descs;
+        DLOG("shader 0x%llx hw %u: %u buffers %u images %u samplers %u attributes, %s%s (highest binding %u, %u descriptors)\n",
+             (unsigned long long)code_addr, (unsigned)hw, s->info.num_buffers, s->info.num_images, s->info.num_samplers,
+             s->info.num_vertex_attribs, s->usable ? "ok" : "UNUSABLE: ", s->usable ? "" : s->why, max_binding, descs);
+    }
     return s;
 }
 
 // ---- Descriptor pools --------------------------------------------------------------------------------
 
+// Pool statistics (the draw stats log): where the pools came from, and how the allocations that made a new pool failed.
+uint64_t g_pools_created = 0, g_pools_reused = 0, g_pools_for_empty_frame = 0, g_pools_for_failure = 0, g_sets_allocated = 0;
+
+// A pool for the frame: a recycled one, or a new one.
+bool AcquirePool(Frame& f) {
+    {
+        std::lock_guard<std::mutex> l(g_pool_mu);
+        if (!g_free_pools.empty()) {
+            f.pools.push_back(g_free_pools.back());
+            g_free_pools.pop_back();
+            ++g_pools_reused;
+            return true;
+        }
+    }
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
+                                          {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096},
+                                          {VK_DESCRIPTOR_TYPE_SAMPLER, 2048},
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 512;
+    pi.poolSizeCount = 4;
+    pi.pPoolSizes = sizes;
+    VkDescriptorPool p;
+    ProfScope prof(kProfSetPool);
+    if (vkCreateDescriptorPool(D.vk->device, &pi, nullptr, &p) != VK_SUCCESS) return false;
+    f.pools.push_back(p);
+    ++g_pools_created;
+    return true;
+}
+
 VkDescriptorSet AllocSet(VkDescriptorSetLayout dsl) {
     Frame& f = CurFrame();
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (f.pools.empty() || attempt == 1) {
-            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
-                                                  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096},
-                                                  {VK_DESCRIPTOR_TYPE_SAMPLER, 2048},
-                                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64}};
-            VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            pi.maxSets = 512;
-            pi.poolSizeCount = 4;
-            pi.pPoolSizes = sizes;
-            VkDescriptorPool p;
-            ProfScope prof(kProfSetPool);
-            if (vkCreateDescriptorPool(D.vk->device, &pi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
-            f.pools.push_back(p);
+        if (f.pools.empty()) {
+            ++g_pools_for_empty_frame;
+            if (!AcquirePool(f)) return VK_NULL_HANDLE;
+        } else if (attempt == 1) {
+            ++g_pools_for_failure;
+            if (!AcquirePool(f)) return VK_NULL_HANDLE;
         }
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = f.pools.back();
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &dsl;
         VkDescriptorSet s;
-        if (vkAllocateDescriptorSets(D.vk->device, &ai, &s) == VK_SUCCESS) return s;
+        const VkResult r = vkAllocateDescriptorSets(D.vk->device, &ai, &s);
+        if (r == VK_SUCCESS) {
+            ++g_sets_allocated;
+            return s;
+        }
+        static int logged;
+        if (logged++ < 8)
+            DLOG("descriptor set allocation failed: VkResult %d (pools of this frame %zu, sets allocated so far %llu)\n", (int)r,
+                 f.pools.size(), (unsigned long long)g_sets_allocated);
     }
     return VK_NULL_HANDLE;
 }
@@ -1944,7 +2006,7 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
         Slice sl;
         ProfScope prof(kProfPush);
         if (!CopyBytes(&push, sizeof(push), &sl)) return false;
-        add_buf(kPushBinding, sl);
+        add_buf(s->push_binding, sl);
     }
     {
         ProfScope prof(kProfSetUpdate);
@@ -3129,6 +3191,9 @@ void PrintDrawStats() {
          (unsigned long long)D.compute_words_back);
     DLOG("  render passes begun: %llu after another target set, %llu with none open (%llu ended by sampling a target written in the pass)\n",
          (unsigned long long)D.pass_key_changes, (unsigned long long)D.pass_reopens, (unsigned long long)D.pass_feedback_ends);
+    DLOG("  descriptor pools: %llu created, %llu recycled; a pool was needed %llu times for a frame without one and %llu times because an allocation failed; %llu sets allocated\n",
+         (unsigned long long)g_pools_created, (unsigned long long)g_pools_reused, (unsigned long long)g_pools_for_empty_frame,
+         (unsigned long long)g_pools_for_failure, (unsigned long long)g_sets_allocated);
     for (int i = 0; i < kProfParts; ++i)
         if (g_prof.calls[i])
             DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,
