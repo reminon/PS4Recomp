@@ -452,8 +452,15 @@ void ImgBarrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, uin
                          nullptr, 1, &b);
 }
 
-void EndPass(VkCommandBuffer cmd) {
+// Why render passes end (debug statistics): the callers name the reason, 0 is "other".
+constexpr int kEndReasons = 13;
+const char* const kEndName[kEndReasons] = {"other", "dummy image creation", "stencil copy", "texture upload", "target (re)creation",
+                                           "compute dispatch", "debug capture", "resolve", "depth clear", "sampling a target written in the pass",
+                                           "fast clear", "other target set", "present or readback"};
+uint64_t g_end_why[kEndReasons] = {};
+void EndPass(VkCommandBuffer cmd, int why = 0) {
     if (!D.pass_open) return;
+    g_end_why[why >= 0 && why < kEndReasons ? why : 0]++;
     D.vk->cmd_end_rendering(cmd);
     D.pass_open = false;
     D.pass_key.clear();
@@ -836,7 +843,7 @@ VkImageView DummyView(VkImageViewType vt) {
                      layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, &img, &mem))
         return VK_NULL_HANDLE;
     VkCommandBuffer cmd = Cmd();
-    EndPass(cmd);
+    EndPass(cmd, 1);
     ImgBarrier(cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, 1, layers, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     VkClearColorValue z{};
     const VkImageSubresourceRange rg{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
@@ -970,7 +977,7 @@ VkImageView StencilView(Target* d, VkImageViewType vt, const ImageDesc& img) {
                          0, &d->sten_img, &d->sten_mem))
             return VK_NULL_HANDLE;
         VkCommandBuffer cmd = Cmd();
-        EndPass(cmd);
+        EndPass(cmd, 2);
         ImgBarrier(cmd, d->sten_img, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     }
     if (d->sten_stamp != d->touched) {
@@ -979,7 +986,7 @@ VkImageView StencilView(Target* d, VkImageViewType vt, const ImageDesc& img) {
         uint8_t* host;
         if (!ArenaAlloc((VkDeviceSize)d->w * d->h, &buf, &off, &host)) return VK_NULL_HANDLE;
         VkCommandBuffer cmd = Cmd();
-        EndPass(cmd);
+        EndPass(cmd, 2);
         Barrier(cmd);
         VkBufferImageCopy rg{};
         rg.bufferOffset = off;
@@ -1311,7 +1318,7 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
             return DummyView(vt);
         }
         VkCommandBuffer cmd = Cmd();
-        EndPass(cmd);
+        EndPass(cmd, 3);
         const VkImageAspectFlags asp = AspectOf(fmt);
         ImgBarrier(cmd, t->img, asp, levels, arr, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         std::vector<VkBufferImageCopy> regions;
@@ -1451,7 +1458,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     const bool twin_ok = slot && slot->mutable_fmt && !depth && UnormTwin(slot->fmt) == UnormTwin(fmt);
     if (slot && ((slot->fmt != fmt && !twin_ok) || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage) || slot->layers != layers || slot->volume != volume)) {
         Target* old = slot.release();
-        if (D.pass_open) EndPass(Cmd());
+        if (D.pass_open) EndPass(Cmd(), 4);
         for (auto& c : D.pass_colors) if (c == old) c = nullptr;
         if (D.pass_depth == old) D.pass_depth = nullptr;
         Defer([old] {
@@ -1496,7 +1503,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     t->volume = volume;
     t->view = MakeView(t->img, fmt, volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, {}, AspectOf(fmt));
     VkCommandBuffer cmd = Cmd();
-    EndPass(cmd);
+    EndPass(cmd, 4);
     const VkImageAspectFlags asp = AspectOf(fmt);
     const uint32_t array_layers = volume ? 1 : layers;
     ImgBarrier(cmd, t->img, asp, 1, array_layers, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -1516,6 +1523,82 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
 
 
 // ---- Pipelines ---------------------------------------------------------------------------------------------
+
+// A VkPipelineCache kept in a file: compiling a pipeline costs the driver milliseconds, a game makes hundreds of them with every
+// new scene (P.T.: about 2 s of stalls per scene change), and the driver can hand the compiled result back when it is asked
+// for the same pipeline again, also in the next run. PS4_VK_PIPELINE_CACHE=<file> names the file ("0" turns the cache off);
+// on Android the default is vk_pipeline_cache.bin in /sdcard/PS4Recomp. The driver checks the header of what it is given (vendor,
+// device, driver version) and drops data that is not its own, so a file from another phone or driver is harmless.
+VkPipelineCache g_pcache = VK_NULL_HANDLE;
+std::string g_pcache_path;
+uint32_t g_pcache_unsaved = 0;
+std::chrono::steady_clock::time_point g_pcache_saved = std::chrono::steady_clock::now();
+uint64_t g_pipes_made = 0, g_pipe_make_ns = 0, g_pipe_cache_bytes = 0;
+
+VkPipelineCache PipelineCache() {
+    static bool tried = false;
+    if (tried) return g_pcache;
+    tried = true;
+    const char* env = getenv("PS4_VK_PIPELINE_CACHE");
+    if (env && !strcmp(env, "0")) return g_pcache;
+    if (env && *env) g_pcache_path = env;
+#ifdef __ANDROID__
+    else g_pcache_path = "/sdcard/PS4Recomp/vk_pipeline_cache.bin";
+#endif
+    std::vector<char> data;
+    if (!g_pcache_path.empty()) {
+        if (FILE* f = fopen(g_pcache_path.c_str(), "rb")) {
+            fseek(f, 0, SEEK_END);
+            const long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (n > 0) {
+                data.resize((size_t)n);
+                if (fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+            }
+            fclose(f);
+        }
+    }
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    ci.initialDataSize = data.size();
+    ci.pInitialData = data.empty() ? nullptr : data.data();
+    if (vkCreatePipelineCache(D.vk->device, &ci, nullptr, &g_pcache) != VK_SUCCESS) {
+        g_pcache = VK_NULL_HANDLE;
+        DLOG("pipeline cache: could not be created\n");
+        return g_pcache;
+    }
+    size_t kept = 0;
+    vkGetPipelineCacheData(D.vk->device, g_pcache, &kept, nullptr);
+    g_pipe_cache_bytes = kept;
+    DLOG("pipeline cache: %s, read %zu bytes from '%s', the driver kept %zu\n", g_pcache ? "created" : "none", data.size(),
+         g_pcache_path.c_str(), kept);
+    return g_pcache;
+}
+
+// Writes the cache to its file: after a few new pipelines, at most every 15 s (force: now, at shutdown). Through a temporary
+// file and a rename, so that a run that dies in the middle of the write leaves the old file whole.
+void SavePipelineCache(bool force) {
+    if (!g_pcache || g_pcache_path.empty() || !g_pcache_unsaved) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && (g_pcache_unsaved < 8 || now - g_pcache_saved < std::chrono::seconds(15))) return;
+    g_pcache_saved = now;
+    size_t n = 0;
+    if (vkGetPipelineCacheData(D.vk->device, g_pcache, &n, nullptr) != VK_SUCCESS || !n) return;
+    std::vector<char> d(n);
+    if (vkGetPipelineCacheData(D.vk->device, g_pcache, &n, d.data()) < VK_SUCCESS) return;
+    const std::string tmp = g_pcache_path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) {
+        static int logged;
+        if (logged++ < 3) DLOG("pipeline cache: cannot write '%s'\n", tmp.c_str());
+        return;
+    }
+    const bool ok = fwrite(d.data(), 1, n, f) == n;
+    fclose(f);
+    if (ok && rename(tmp.c_str(), g_pcache_path.c_str()) == 0) {
+        g_pcache_unsaved = 0;
+        g_pipe_cache_bytes = n;
+    }
+}
 
 VkDescriptorSetLayout EmptyLayout() {
     static VkDescriptorSetLayout l = VK_NULL_HANDLE;
@@ -1737,7 +1820,12 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
     gi.pDynamicState = &dys;
     gi.layout = layout;
     VkPipeline p = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(D.vk->device, VK_NULL_HANDLE, 1, &gi, nullptr, &p);
+    const auto t_make = std::chrono::steady_clock::now();
+    const VkResult r = vkCreateGraphicsPipelines(D.vk->device, PipelineCache(), 1, &gi, nullptr, &p);
+    g_pipe_make_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_make).count();
+    g_pipes_made++;
+    g_pcache_unsaved++;
+    SavePipelineCache(false);
     if (r != VK_SUCCESS) {
         static int logged;
         if (logged++ < 8) DLOG("vkCreateGraphicsPipelines failed: VkResult %d\n", (int)r);
@@ -2112,7 +2200,8 @@ VkPipeline GetComputePipeline(Shader* cs, VkPipelineLayout layout) {
     ci.stage.pName = cs->entry.c_str();
     ci.layout = layout;
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(D.vk->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(D.vk->device, PipelineCache(), 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    g_pcache_unsaved++;
     cache[cs] = p;
     return p;
 }
@@ -2151,7 +2240,7 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     StageOut so;
     if (!BindStage(cs, ud, regs, &so, true)) return false;
     VkCommandBuffer cmd = Cmd();
-    EndPass(cmd);
+    EndPass(cmd, 5);
     VkPipelineLayout layout = GetPipelineLayout(cs->dsl, EmptyLayout());
     VkPipeline pipe = layout ? GetComputePipeline(cs, layout) : VK_NULL_HANDLE;
     if (!pipe) return false;
@@ -2214,7 +2303,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             if (g_occ != VK_NULL_HANDLE) {
                 VkCommandBuffer qc = Cmd();
                 if (qc) {
-                    EndPass(qc);
+                    EndPass(qc, 6);
                     vkCmdResetQueryPool(qc, g_occ, g_occ_n, 1);
                     g_occ_cur = (int32_t)g_occ_n;
                 }
@@ -2260,7 +2349,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             NoteSkip(kSkipTarget, "resolve between incompatible targets", sc0.address);
             return true;
         }
-        EndPass(cmd);
+        EndPass(cmd, 7);
         if (src->samples != dst->samples && dst->samples != 1) {
             NoteSkip(kSkipTarget, "resolve into a multisampled target", dc0.address);
             return true;
@@ -2348,7 +2437,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         if (rs.depth.depth_clear_enable && (rs.raster.prim == P::RectList || rs.ds.depth_test)) clear_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (rs.depth.stencil_clear_enable && HasStencil(depth->fmt)) clear_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
         if (clear_aspects) {
-            EndPass(cmd);
+            EndPass(cmd, 8);
             const VkImageSubresourceRange rg{clear_aspects & AspectOf(depth->fmt), 0, 1, 0, 1};
             VkClearDepthStencilValue z{rs.depth.depth_clear, rs.depth.stencil_clear};
             vkCmdClearDepthStencilImage(cmd, depth->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
@@ -2539,7 +2628,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             }
         if (own && D.written_since_barrier) {
             D.pass_feedback_ends++;
-            EndPass(cmd);
+            EndPass(cmd, 9);
             D.written_since_barrier = false;
         }
     }
@@ -2589,7 +2678,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
                 continue;
             }
         }
-        EndPass(cmd);
+        EndPass(cmd, 10);
         const VkImageSubresourceRange rg{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cmd, colors[i]->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg);
         Barrier(cmd);
@@ -2609,7 +2698,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     if (!D.pass_open || D.pass_key != pkey) {
         if (D.pass_open) D.pass_key_changes++;
         else D.pass_reopens++;
-        EndPass(cmd);
+        EndPass(cmd, 11);
         VkRenderingAttachmentInfoKHR ca[8] = {};
         uint32_t nc = 0;
         for (uint32_t i = 0; i < 8; ++i) {
@@ -2774,6 +2863,24 @@ void DecodeTexel(VkFormat fmt, const uint8_t* p, float* v) {
     case VK_FORMAT_R16G16_SFLOAT:
         v[0] = ps4vkclear::Half(p[0] | (p[1] << 8)); v[1] = ps4vkclear::Half(p[2] | (p[3] << 8));
         break;
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: {
+        uint32_t u;
+        memcpy(&u, p, 4);
+        v[0] = ps4vkclear::AsFloat(u);
+        break;
+    }
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
+        uint32_t u;
+        memcpy(&u, p, 4);
+        v[0] = ps4vkclear::UFloat(u & 2047, 6); v[1] = ps4vkclear::UFloat((u >> 11) & 2047, 6); v[2] = ps4vkclear::UFloat(u >> 22, 5);
+        break;
+    }
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
+        uint32_t u;
+        memcpy(&u, p, 4);
+        v[0] = (u & 1023) / 1023.f; v[1] = ((u >> 10) & 1023) / 1023.f; v[2] = ((u >> 20) & 1023) / 1023.f; v[3] = (u >> 30) / 3.f;
+        break;
+    }
     default:
         for (int i = 0; i < 4; ++i) v[i] = ps4vkclear::Half(p[2 * i] | (p[2 * i + 1] << 8));
         break;
@@ -2789,7 +2896,7 @@ void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info) {
     const uint32_t bpp = DumpBytesPerPixel(t->fmt);
     if (!bpp || t->samples != 1) return;
     VkCommandBuffer cmd = Cmd();
-    EndPass(cmd);
+    EndPass(cmd, 6);
     Barrier(cmd);
     VkBuffer buf;
     VkDeviceSize off;
@@ -2921,34 +3028,42 @@ void DumpTargets() {
         VkDeviceSize off;
         uint8_t* host;
         uint32_t bpp;
+        VkImageAspectFlags aspect;
     };
     std::vector<One> list;
     VkCommandBuffer cmd = Cmd();
-    EndPass(cmd);
+    EndPass(cmd, 6);
     Barrier(cmd);
-    for (auto& kv : D.colors) {
-        Target* t = kv.second.get();
+    std::vector<std::pair<uint64_t, Target*>> all;
+    for (auto& kv : D.colors) all.emplace_back(kv.first, kv.second.get());
+    for (auto& kv : D.depths) all.emplace_back(kv.first, kv.second.get());
+    for (auto& kv2 : all) {
+        Target* t = kv2.second;
+        const struct { uint64_t first; } kv{kv2.first};
         uint32_t bpp = 0;
+        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         switch (t->fmt) {
         case VK_FORMAT_R8_UNORM: bpp = 1; break;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
-        case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R16G16_SFLOAT: bpp = 4; break;
+        case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: bpp = 4; break;
         case VK_FORMAT_R16G16B16A16_SFLOAT: bpp = 8; break;
         case VK_FORMAT_R16_SFLOAT: bpp = 2; break;
+        case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: bpp = 4; aspect = VK_IMAGE_ASPECT_DEPTH_BIT; break;
         default: break;
         }
-        if (!bpp || t->samples != 1 || t->depth) {
+        if (!bpp || t->samples != 1) {
             DLOG("dump: target 0x%llx %ux%u VkFormat %d not dumped\n", (unsigned long long)kv.first, t->w, t->h, (int)t->fmt);
             continue;
         }
-        One o{t, VK_NULL_HANDLE, 0, nullptr, bpp};
+        One o{t, VK_NULL_HANDLE, 0, nullptr, bpp, aspect};
         if (!ArenaAlloc((VkDeviceSize)t->w * t->h * bpp, &o.buf, &o.off, &o.host)) {
             DLOG("dump: no arena space for target 0x%llx %ux%u\n", (unsigned long long)kv.first, t->w, t->h);
             continue;
         }
         VkBufferImageCopy rg{};
         rg.bufferOffset = o.off;
-        rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rg.imageSubresource = {aspect, 0, 0, 1};
         rg.imageExtent = {t->w, t->h, 1};
         vkCmdCopyImageToBuffer(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, o.buf, 1, &rg);
         list.push_back(o);
@@ -2959,7 +3074,14 @@ void DumpTargets() {
     for (const One& o : list) {
         const Target* t = o.t;
         double mn[4] = {1e30, 1e30, 1e30, 1e30}, mx[4] = {-1e30, -1e30, -1e30, -1e30}, sum[4] = {};
-        const uint32_t nch = o.bpp == 1 || o.bpp == 2 ? 1 : (o.bpp == 4 && (t->fmt == VK_FORMAT_R16G16_SFLOAT)) ? 2 : 4;
+        const bool is_depth = o.aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+        const bool hdr = t->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
+                         t->fmt == VK_FORMAT_R16G16_SFLOAT || t->fmt == VK_FORMAT_R16_SFLOAT || t->fmt == VK_FORMAT_R32_SFLOAT;
+        const uint32_t nch = o.bpp == 1 || o.bpp == 2 || is_depth || t->fmt == VK_FORMAT_R32_SFLOAT ? 1
+                             : t->fmt == VK_FORMAT_R16G16_SFLOAT                                    ? 2
+                             : t->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32                          ? 3
+                                                                                                    : 4;
+        uint64_t nonfinite = 0;
         const uint32_t qw = std::max(1u, t->w / 4), qh = std::max(1u, t->h / 4);
         std::vector<uint8_t> img((size_t)qw * qh * 3);
         auto texel = [&](uint32_t x, uint32_t y, float* v) {
@@ -2970,6 +3092,10 @@ void DumpTargets() {
                 float v[4];
                 texel(x, y, v);
                 for (uint32_t c = 0; c < nch; ++c) {
+                    if (!std::isfinite(v[c])) {
+                        nonfinite++;
+                        v[c] = 0;
+                    }
                     mn[c] = std::min<double>(mn[c], v[c]);
                     mx[c] = std::max<double>(mx[c], v[c]);
                     sum[c] += v[c];
@@ -2977,7 +3103,8 @@ void DumpTargets() {
                 const uint32_t qx = x / 4, qy = y / 4;
                 if (qx < qw && qy < qh)
                     for (int c = 0; c < 3; ++c) {
-                        const float f = nch == 1 ? v[0] : v[c];
+                        float f = nch == 1 ? v[0] : v[c];
+                        if (hdr) f = 1.f - expf(-std::max(0.f, f)); // a float target's values above 1 stay visible
                         img[((size_t)qy * qw + qx) * 3 + c] = (uint8_t)(std::min(1.f, std::max(0.f, f)) * 255.f + 0.5f);
                     }
             }
@@ -2986,6 +3113,8 @@ void DumpTargets() {
              (unsigned long long)t->addr, t->w, t->h, (int)t->fmt, mn[0], nch > 1 ? mn[1] : 0, nch > 2 ? mn[2] : 0, nch > 3 ? mn[3] : 0,
              mx[0], nch > 1 ? mx[1] : 0, nch > 2 ? mx[2] : 0, nch > 3 ? mx[3] : 0, sum[0] / n, nch > 1 ? sum[1] / n : 0,
              nch > 2 ? sum[2] / n : 0, nch > 3 ? sum[3] / n : 0);
+        if (nonfinite) DLOG("dump: target 0x%llx has %llu NaN or infinite values (counted as 0 above)\n", (unsigned long long)t->addr,
+                            (unsigned long long)nonfinite);
         char path[512];
         snprintf(path, sizeof path, "%s/dump_f%llu_%llx_%ux%u_fmt%d.ppm", dir ? dir : "/sdcard/PS4Recomp", (unsigned long long)D.presented,
                  (unsigned long long)t->addr, t->w, t->h, (int)t->fmt);
@@ -3033,7 +3162,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
         // GPU presentation: the finished target goes into the swapchain (a blit, or the output pass when the output gamma is
         // not 1), no pixels go through the CPU. An sRGB target's bytes are the display's as they are.
         VkCommandBuffer cmd = Cmd();
-        EndPass(cmd);
+        EndPass(cmd, 12);
         Barrier(cmd);
         D.written_since_barrier = false;
         const auto t_flush = std::chrono::steady_clock::now();
@@ -3072,7 +3201,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
         if (!MakeHostBuffer(bytes + (bytes >> 2), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_readback)) return false;
     }
     VkCommandBuffer cmd = Cmd();
-    EndPass(cmd);
+    EndPass(cmd, 12);
     VkBufferImageCopy r{};
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.imageExtent = {t->w, t->h, 1};
@@ -3119,7 +3248,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                     if (!MakeHostBuffer(obytes + (obytes >> 2), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_readback)) break;
                 }
                 VkCommandBuffer c2 = Cmd();
-                EndPass(c2);
+                EndPass(c2, 6);
                 VkImage rd = o->img;
                 VkImage tmp = VK_NULL_HANDLE;
                 VkDeviceMemory tmpmem = VK_NULL_HANDLE;
@@ -3194,6 +3323,10 @@ void PrintDrawStats() {
     DLOG("  descriptor pools: %llu created, %llu recycled; a pool was needed %llu times for a frame without one and %llu times because an allocation failed; %llu sets allocated\n",
          (unsigned long long)g_pools_created, (unsigned long long)g_pools_reused, (unsigned long long)g_pools_for_empty_frame,
          (unsigned long long)g_pools_for_failure, (unsigned long long)g_sets_allocated);
+    for (int i = 0; i < kEndReasons; ++i)
+        if (g_end_why[i]) DLOG("  render passes ended by %s: %llu\n", kEndName[i], (unsigned long long)g_end_why[i]);
+    DLOG("  pipelines: %llu made in %.1f ms (cache file %llu bytes)\n", (unsigned long long)g_pipes_made, g_pipe_make_ns / 1e6,
+         (unsigned long long)g_pipe_cache_bytes);
     for (int i = 0; i < kProfParts; ++i)
         if (g_prof.calls[i])
             DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,
@@ -3204,6 +3337,7 @@ void PrintDrawStats() {
 void ShutdownDraw() {
     if (!D.vk || !D.vk->device) return;
     vkDeviceWaitIdle(D.vk->device);
+    SavePipelineCache(true);
     // Resources are left to the process exit: the device outlives this module.
     D.inited = false;
 }
