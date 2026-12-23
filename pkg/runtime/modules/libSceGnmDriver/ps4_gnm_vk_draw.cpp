@@ -2914,14 +2914,18 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
     }
     {
         static uint64_t n;
-        if (n++ < 4 || n % 240 == 0) {
-            uint64_t nz = 0;
-            uint8_t mx = 0;
-            for (size_t i = 0; i < bgra.size(); i += 4) {
-                const uint8_t m = std::max({bgra[i], bgra[i + 1], bgra[i + 2]});
-                nz += m != 0;
-                mx = std::max(mx, m);
-            }
+        static bool last_black = true;
+        ++n;
+        uint64_t nz = 0;
+        uint8_t mx = 0;
+        for (size_t i = 0; i < bgra.size(); i += 4) {
+            const uint8_t m = std::max({bgra[i], bgra[i + 1], bgra[i + 2]});
+            nz += m != 0;
+            mx = std::max(mx, m);
+        }
+        // Logged for the first presents, every 240th, and whenever the picture turns black or stops being black.
+        if (n <= 4 || n % 240 == 0 || (nz == 0) != last_black) {
+            last_black = nz == 0;
             DLOG("present #%llu: %llu of %u pixels not black (brightest channel %u), target format %d, %llu draws drawn so far\n",
                  (unsigned long long)n, (unsigned long long)nz, w * h, (unsigned)mx, (int)t->fmt, (unsigned long long)D.drawn);
             // the other color targets, to see where the picture is made
