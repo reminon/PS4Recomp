@@ -21,14 +21,17 @@
  * (288 bytes, more than the 128 bytes Adreno guarantees) becomes a storage buffer at a binding of its
  * own, and the fragment stage moves to descriptor set 1 so the two stages' binding numbers cannot meet.
  *
- * Not done yet (each is counted and logged as a skip reason, see PrintDrawStats): RectList (needs the
- * capture-and-expand vertex variant that exists only as MSL), per-vertex pixel shader parameters,
+ * RectList draws get a generated geometry shader (ps4_gnm_vk_rect.h) that adds the 4th vertex of each rectangle.
+ *
+ * Not done yet (each is counted and logged as a skip reason, see PrintDrawStats): per-vertex pixel shader parameters,
  * tessellation and geometry shaders, shader storage writes (buffers and images), shaders that read
  * guest memory through run-time V#s, indirect draws (the CP converts those to direct ones), compute.
  */
 #if defined(__ANDROID__) || defined(PS4_GNM_VK_TEST)
 
 #include <string.h>
+
+#include "ps4_gnm_vk_rect.h"
 
 #include <algorithm>
 #include <chrono>
@@ -109,6 +112,10 @@ struct Shader {
     std::vector<gcn_sampler_binding> smps;
     bool usable = false;
     const char* why = "";
+    // RectList: the geometry shader that makes the 4th vertex of each rectangle (built on first use, see RectGeometry).
+    VkShaderModule rect_gs = VK_NULL_HANDLE;
+    bool rect_tried = false;
+    std::string rect_why;
 };
 
 struct Tex {
@@ -561,6 +568,35 @@ Shader* MakeShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64_t
         }
     }
     return s.release();
+}
+
+// The geometry shader that completes each rectangle of a RectList draw (ps4_gnm_vk_rect.h), made from the vertex shader's SPIR-V.
+VkShaderModule RectGeometry(Shader* vs) {
+    if (vs->rect_tried) return vs->rect_gs;
+    vs->rect_tried = true;
+    size_t nw = 0;
+    const uint32_t* sp = gcn_shader_spirv(vs->sh, &nw);
+    std::vector<uint32_t> gs;
+    std::string why;
+    if (!sp || !nw) {
+        vs->rect_why = "RectList draw: no vertex SPIR-V";
+        return VK_NULL_HANDLE;
+    }
+    ps4rect::RectGeometryBuilder b;
+    if (!b.Build(sp, nw, &gs, &why)) {
+        vs->rect_why = "RectList draw: " + why;
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = gs.size() * 4;
+    mi.pCode = gs.data();
+    if (vkCreateShaderModule(D.vk->device, &mi, nullptr, &vs->rect_gs) != VK_SUCCESS) {
+        vs->rect_why = "RectList draw: the geometry shader was rejected";
+        vs->rect_gs = VK_NULL_HANDLE;
+    } else {
+        DLOG("RectList geometry shader built for vertex shader 0x%llx (%zu words)\n", (unsigned long long)vs->code_addr, gs.size());
+    }
+    return vs->rect_gs;
 }
 
 Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint64_t code_addr, const uint32_t ud[16]) {
@@ -1441,6 +1477,7 @@ struct PipeDesc {
     VkFormat depth = VK_FORMAT_UNDEFINED;
     uint32_t samples = 1;
     const RenderState* rs = nullptr;
+    VkShaderModule rect_gs = VK_NULL_HANDLE; // RectList: geometry shader stage between the vertex and the fragment shader
 };
 
 template <class T> void Put(std::string& k, const T& v) { k.append((const char*)&v, sizeof(v)); }
@@ -1451,6 +1488,7 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
     Put(key, pd.vs);
     Put(key, pd.ps);
     Put(key, pd.topo);
+    Put(key, pd.rect_gs);
     for (const auto& a : pd.attrs) {
         Put(key, a.location);
         Put(key, a.binding);
@@ -1493,13 +1531,20 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
     auto it = D.pipes.find(key);
     if (it != D.pipes.end()) return it->second;
 
-    VkPipelineShaderStageCreateInfo stages[2] = {};
+    VkPipelineShaderStageCreateInfo stages[3] = {};
     uint32_t ns = 0;
     stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[ns].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[ns].module = pd.vs->mod;
     stages[ns].pName = pd.vs->entry.c_str();
     ns++;
+    if (pd.rect_gs) {
+        stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[ns].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+        stages[ns].module = pd.rect_gs;
+        stages[ns].pName = "main";
+        ns++;
+    }
     if (pd.ps) {
         stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         stages[ns].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1529,6 +1574,7 @@ VkPipeline GetPipeline(const PipeDesc& pd, VkPipelineLayout layout) {
                                                                                                        : VK_POLYGON_MODE_FILL;
     rz.cullMode = rs.raster.cull_mode == MTLCullModeFront ? VK_CULL_MODE_FRONT_BIT
                   : rs.raster.cull_mode == MTLCullModeBack ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    if (pd.rect_gs) rz.cullMode = VK_CULL_MODE_NONE; // a rectangle is never culled
     // The decoder gives the winding Metal needs: Metal's viewport cannot have a negative height, so for a guest viewport with a
     // positive y scale (a negative height here) it exchanges the sense of the face (outside the clip-disabled screen-space case).
     // This renderer's viewport is negated instead (see DrawImpl) and puts every vertex exactly where the guest's does, so the guest's
@@ -1887,6 +1933,9 @@ std::vector<uint32_t> ExpandIndices(const std::vector<uint32_t>& src, ps4gnm::Pr
     } else if (p == P::TriangleFan || p == P::Polygon) {
         *topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         for (size_t i = 1; i + 1 < src.size(); ++i) o.insert(o.end(), {src[0], src[i], src[i + 1]});
+    } else if (p == P::RectList) {
+        *topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        o.assign(src.begin(), src.begin() + (ptrdiff_t)(src.size() / 3 * 3));
     } else if (p == P::LineLoop) {
         *topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
         o = src;
@@ -2191,10 +2240,13 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             depth->touched = ++D.depth_epoch;
         }
     }
-    if (rs.raster.prim == P::RectList) {
+    const bool rect = rs.raster.prim == P::RectList;
+    if (rect) {
         if (depth && (rs.depth.depth_clear_enable || rs.depth.stencil_clear_enable)) return true;
-        NoteSkip(kSkipRect, "RectList draw", regs[0x2C0C]);
-        return true;
+        if (!D.vk->features.geometryShader) {
+            NoteSkip(kSkipRect, "RectList draw: the device has no geometry shaders", regs[0x2C0C]);
+            return true;
+        }
     }
 
     // ---- shaders
@@ -2378,6 +2430,13 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     pd.vs = vs;
     pd.ps = ps;
     pd.topo = topo;
+    if (rect) {
+        pd.rect_gs = RectGeometry(vs);
+        if (!pd.rect_gs) {
+            NoteSkip(kSkipRect, vs->rect_why.c_str(), vs_addr);
+            return true;
+        }
+    }
     pd.rs = &rs;
     for (int i = 0; i < 8; ++i) pd.color[i] = cfmt[i];
     pd.depth = dfmt;
