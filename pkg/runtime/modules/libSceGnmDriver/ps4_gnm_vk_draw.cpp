@@ -1372,7 +1372,13 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
             }
         }
     }
-    const uint64_t vkey = ((uint64_t)vt << 40) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ ((uint64_t)b.is_depth << 60);
+    // The levels the descriptor names: BASE_LEVEL..LAST_LEVEL of the guest image. A streaming game keeps the small levels of a texture
+    // resident first and points the descriptor at them; level 0 of such a texture holds no data yet, so a view of all levels
+    // sampled garbage (white) instead of the resident ones.
+    const uint32_t view_base = std::min<uint32_t>(img.base_level, t->levels - 1);
+    const uint32_t view_levels = std::max(1u, std::min<uint32_t>(img.NumViewLevels(), t->levels - view_base));
+    const uint64_t vkey = (((uint64_t)vt << 40) ^ Fnv(&img.view_swizzle, sizeof(img.view_swizzle)) ^ ((uint64_t)b.is_depth << 60)) ^
+                          ((uint64_t)view_base << 48) ^ ((uint64_t)view_levels << 52);
     auto it = t->views.find(vkey);
     if (it == t->views.end()) {
         VkComponentMapping cm{VkFromCompSwizzle(img.view_swizzle.r), VkFromCompSwizzle(img.view_swizzle.g),
@@ -1382,7 +1388,13 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
                                     !(vt == VK_IMAGE_VIEW_TYPE_2D && layers > 1 && cube)
                                 ? 1
                                 : t->layers;
-        VkImageView v = MakeView(t->img, fmt, vt, 0, t->levels, 0, d3 ? 1 : (vt == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : vl), cm, asp);
+        if (view_base) {
+            static int logged_base;
+            if (logged_base++ < 30)
+                DLOG("texture view of 0x%llx %ux%u fmt %d starts at level %u (%u of %u levels)\n", (unsigned long long)img.address, img.width,
+                     img.height, (int)fmt, view_base, view_levels, t->levels);
+        }
+        VkImageView v = MakeView(t->img, fmt, vt, view_base, view_levels, 0, d3 ? 1 : (vt == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : vl), cm, asp);
         it = t->views.emplace(vkey, v).first;
     }
     return it->second ? it->second : DummyView(vt);
