@@ -132,6 +132,8 @@ struct Tex {
     uint64_t full_frame = 0; // the presented-frame count of the last full sample hash
     uint64_t last_use = 0;
     uint64_t bytes = 0;
+    uint64_t dec_epoch = 0;          // the GPU-written targets under this texture when it was made (see DecodedEpoch)
+    uint64_t seen_epoch = ~0ull;     // D.storage_epoch when dec_epoch was last checked
     uint64_t exact = 0;       // debug (PS4_VK_TEX_CHECK): hash of every guest byte of the texture when it was uploaded
     uint64_t exact_frame = 0; // the presented frame of that upload
     std::map<uint64_t, VkImageView> views;
@@ -155,6 +157,10 @@ struct Target {
     uint64_t base_frame = 0;   // the presented-frame count of that hash
     uint64_t stale_frame = 0;  // the presented-frame count at which `stale` was computed
     bool stale = false;
+    // A compute shader wrote this storage image (a game that decodes textures on the GPU writes block-compressed data as
+    // uint texels). The guest memory behind it stays unwritten, so a texture of that memory is made from this image.
+    bool gpu_wrote = false;
+    uint64_t write_epoch = 0;  // D.storage_epoch of the last compute dispatch that bound it as a storage image
     uint64_t last_use = 0;
     std::map<uint64_t, VkImageView> sampled_views;
     // An 8-bit RGBA/BGRA target is created with both its UNORM and its sRGB format as view formats: the guest writes and
@@ -202,6 +208,7 @@ struct DrawState {
     uint64_t draws = 0, drawn = 0, tex_uploads = 0, passes = 0;
     uint64_t pass_key_changes = 0, pass_reopens = 0, pass_feedback_ends = 0;
     uint64_t compute_runs = 0, compute_words_back = 0;
+    uint64_t storage_epoch = 0; // counts compute bindings of storage images
     uint64_t skipped[kSkipCount] = {};
     uint64_t tick = 0;
     uint64_t presented = 1; // presented frames, plus one
@@ -1064,6 +1071,39 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
     return v;
 }
 
+
+// Bytes of one texel of the formats a compute shader writes block data through (0: not one of them).
+uint32_t StorageTexelBytes(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SFLOAT:
+            return 8;
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+        default: return 0;
+    }
+}
+
+// The GPU-written storage images under [addr, addr + bytes): a texture made over them depends on what they hold, which the
+// guest memory does not (the shader's stores never reach it), so their write epochs go into the texture's identity.
+uint64_t DecodedEpoch(uint64_t addr, uint64_t bytes) {
+    uint64_t ep = 0;
+    for (auto& kv : D.colors) {
+        const Target* t = kv.second.get();
+        if (t->gpu_wrote && t->addr < addr + bytes && t->addr + 16ull * t->w * t->h > addr) ep += t->write_epoch * 0x9E3779B97F4A7C15ull + 1;
+    }
+    return ep;
+}
+
+// The storage image holding one level of a block-compressed texture as uint texels (one texel per block), or null.
+Target* DecodedLevel(uint64_t addr, uint32_t blocks_w, uint32_t blocks_h, uint32_t block_bytes) {
+    auto it = D.colors.find(addr);
+    if (it == D.colors.end()) return nullptr;
+    Target* t = it->second.get();
+    if (!t->gpu_wrote || !t->storage || t->depth || t->volume || t->layers != 1 || t->samples != 1 || t->w != blocks_w || t->h != blocks_h ||
+        StorageTexelBytes(t->fmt) != block_bytes)
+        return nullptr;
+    return t;
+}
+
 VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8], bool* uses_target, Target** which) {
     const VkImageViewType vt = ViewTypeOf(b.view_type, b.is_array);
     *uses_target = false;
@@ -1279,7 +1319,10 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         hash = SampleHash(img.address, lay.total_size);
     }
     if (slot) slot->hash_frame = D.presented;
-    if (slot && slot->hash != hash) {
+    uint64_t dec = slot ? slot->dec_epoch : 0;
+    if (!slot || slot->seen_epoch != D.storage_epoch) dec = DecodedEpoch(img.address, lay.total_size);
+    if (slot) slot->seen_epoch = D.storage_epoch;
+    if (slot && (slot->hash != hash || slot->dec_epoch != dec)) {
         // contents changed: a new image; the old one stays for the work already recorded
         Tex* old = slot.release();
         Defer([old] {
@@ -1295,6 +1338,8 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         t->levels = levels;
         t->layers = layers;
         t->hash = hash;
+        t->dec_epoch = dec;
+        t->seen_epoch = D.storage_epoch;
         t->hash_frame = D.presented;
         t->full_frame = D.presented;
         t->quick = have_quick ? quick : QuickHash(img.address, lay.total_size);
@@ -1325,7 +1370,15 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         ImgBarrier(cmd, t->img, asp, levels, arr, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         std::vector<VkBufferImageCopy> regions;
         const uint32_t bw = img.pixel.block_width ? img.pixel.block_width : 1, bh = img.pixel.block_height ? img.pixel.block_height : 1;
+        // A game that decodes its textures on the GPU leaves the block data in storage images, not in guest memory: those
+        // levels are copied from the image (same bytes per block and per uint texel), the others from guest memory.
+        std::vector<Target*> dec_src(levels, nullptr);
+        if (img.pixel.compressed && !d3 && !d1 && !cube && layers == 1)
+            for (uint32_t m = 0; m < levels; ++m)
+                dec_src[m] = DecodedLevel(img.address + lay.mips[m].offset, (std::max(1u, img.width >> m) + bw - 1) / bw,
+                                          (std::max(1u, img.height >> m) + bh - 1) / bh, img.pixel.bytes_per_block);
         for (uint32_t m = 0; m < levels; ++m) {
+            if (dec_src[m]) continue;
             VkBufferImageCopy r{};
             r.bufferOffset = st.off + lay.mips[m].offset;
             r.bufferRowLength = lay.mips[m].pitch * bw;
@@ -1334,8 +1387,24 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
             r.imageExtent = {std::max(1u, img.width >> m), std::max(1u, img.height >> m), d3 ? std::max(1u, img.depth >> m) : 1};
             regions.push_back(r);
         }
-        vkCmdCopyBufferToImage(cmd, st.buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(),
-                               regions.data());
+        if (!regions.empty())
+            vkCmdCopyBufferToImage(cmd, st.buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(), regions.data());
+        uint32_t from_gpu = 0;
+        for (uint32_t m = 0; m < levels; ++m) {
+            if (!dec_src[m]) continue;
+            if (!from_gpu++) Barrier(cmd); // the shader's stores before the copy reads them
+            VkImageCopy c{};
+            c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+            c.extent = {dec_src[m]->w, dec_src[m]->h, 1}; // in texels of the source: one per block of the texture
+            vkCmdCopyImage(cmd, dec_src[m]->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        }
+        if (from_gpu) {
+            static int logged_dec;
+            if (logged_dec++ < 20)
+                DLOG("texture 0x%llx %ux%u fmt %d: %u of %u levels copied from the storage images a compute shader wrote\n",
+                     (unsigned long long)img.address, img.width, img.height, (int)fmt, from_gpu, levels);
+        }
         ImgBarrier(cmd, t->img, asp, levels, arr, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         {
             uint64_t nzb = 0;
@@ -2037,6 +2106,8 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
                 return false;
             }
             t->last_use = D.tick;
+            t->gpu_wrote = true;
+            t->write_epoch = ++D.storage_epoch;
             VkImageView sv = t->view;
             if (t->layers > 1 && !t->volume) {
                 const uint64_t key = (1ull << 63) | ((uint64_t)ViewTypeOf(b.view_type, b.is_array) << 32);

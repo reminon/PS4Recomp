@@ -479,8 +479,53 @@ void NotifyGuestWrite(uint64_t addr, uint64_t size, bool is_fill, uint32_t, bool
 
 uint8_t* Gds() { return g_gds; }
 
-bool GpuDma(bool, bool, uint64_t, uint32_t, bool, uint64_t, uint32_t, int) {
-    return false; // the CP drains the GPU and copies on the CPU
+// A CP DMA_DATA copy (or a 32-bit fill) between guest memory and GDS, done at once on the CPU in packet order. Nothing makes it
+// wait for the GPU: the draws and dispatches recorded before it have already taken their guest bytes, compute results reach
+// guest memory before the dispatch returns, and nothing else the GPU does writes guest memory behind the CP's back. (Draining
+// the GPU for each of the tens of thousands of these a second left the CPU idle most of every frame.)
+bool GpuDma(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, bool dst_gds, uint64_t dst, uint32_t n, int) {
+    GuestContext* ctx = R.gctx;
+    if (!ctx || !ctx->mem_base || n == 0) return false;
+    uint8_t* d;
+    if (dst_gds) {
+        if (dst + n > 0x10000) return false;
+        d = g_gds + dst;
+    } else {
+        if (dst == 0 || dst >= ctx->mem_size || n > ctx->mem_size - dst) return false;
+        d = ctx->mem_base + dst;
+    }
+    if (src_fill) {
+        if (!dst_gds && n == 8 && ((uintptr_t)d & 7u) == 0) {
+            __atomic_store_n((uint64_t*)d, (uint64_t)fill_value | ((uint64_t)fill_value << 32), __ATOMIC_RELEASE);
+        } else if (!dst_gds && n == 4 && ((uintptr_t)d & 3u) == 0) {
+            __atomic_store_n((uint32_t*)d, fill_value, __ATOMIC_RELEASE);
+        } else {
+            for (uint32_t i = 0; i + 4 <= n; i += 4) memcpy(d + i, &fill_value, 4);
+        }
+        if (!dst_gds) NotifyGuestWrite(dst, n, true, fill_value, true);
+        return true;
+    }
+    const uint8_t* sp;
+    if (src_gds) {
+        if (src + n > 0x10000) return false;
+        sp = g_gds + src;
+    } else {
+        if (src == 0 || src + n > ctx->mem_size) return false;
+        sp = ctx->mem_base + src;
+    }
+    if (!dst_gds && n == 8 && ((uintptr_t)d & 7u) == 0) {
+        uint64_t v = 0;
+        memcpy(&v, sp, 8);
+        __atomic_store_n((uint64_t*)d, v, __ATOMIC_RELEASE);
+    } else if (!dst_gds && n == 4 && ((uintptr_t)d & 3u) == 0) {
+        uint32_t v = 0;
+        memcpy(&v, sp, 4);
+        __atomic_store_n((uint32_t*)d, v, __ATOMIC_RELEASE);
+    } else {
+        memmove(d, sp, n);
+    }
+    if (!dst_gds) NotifyGuestWrite(dst, n, false, 0, true);
+    return true;
 }
 
 // ---- Presentation ---------------------------------------------------------------------------------
