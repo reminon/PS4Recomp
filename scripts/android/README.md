@@ -9,6 +9,7 @@ everything (with live progress) to `~/<game>-all.log`.
 | `build-hm1.sh` | Hotline Miami | `~/out/hm1-android/HM1.apk` |
 | `build-hm2.sh` | Hotline Miami 2 | `~/out/hm2-android/HM2.apk` |
 | `build-journey.sh` | Journey, Flower and flOw in one APK | `~/out/journey-android/Journey.apk` |
+| `build.sh` | Interactive menu: choose one or several games, or `a` for all; `build.sh pt hm1` skips the menu | the chosen games |
 
 The games are read from `~/games/<game>/<title ID>` (set `PS4_GAMES_DIR` to change the folder) and the
 output goes to `~/out` (`PS4_OUT_DIR`). A game with a new package is added with a three-line script that
