@@ -207,6 +207,11 @@ static const char *const kSyncNames[8] = {"eop", "release_mem", "eos", "write_da
 static std::atomic<uint64_t> g_flush_counts[8];
 static const char *const kFlushNames[8] = {"wait_reg_mem", "gfx_wait_suspend", "gfx_queue_end", "watchdog_resume", "compute_suspended", "compute_commit", "gpu_idle", "other"};
 static void CountFlush(int idx) { g_flush_counts[idx & 7]++; }
+// DMA_DATA packets that drained the GPU: [source kind][destination kind][size class], kinds 0 memory, 1 GDS, 2 fill value
+static std::atomic<uint64_t> g_dma_drains[3][2][3];
+static void CountDmaDrain(uint32_t src_kind, bool dst_gds, uint32_t n) {
+    g_dma_drains[src_kind > 2 ? 0 : src_kind][dst_gds ? 1 : 0][n <= 8 ? 0 : n <= 256 ? 1 : 2]++;
+}
 static void SyncGpu(int reason = 7) {
     if ((reason & 7) <= 3) ps4draw::NoteGpuFence();
     if (ps4draw::HasPendingWork()) {
@@ -226,7 +231,14 @@ extern "C" void ps4_gnm_print_sync_stats(void) {
     for (int i = 0; i < 8; i++) fprintf(stderr, " %s=%llu", kSyncNames[i], (unsigned long long)g_sync_counts[i].exchange(0));
     fprintf(stderr, "\n[ps4-gnm] other GPU commits:");
     for (int i = 0; i < 8; i++) fprintf(stderr, " %s=%llu", kFlushNames[i], (unsigned long long)g_flush_counts[i].exchange(0));
-    fprintf(stderr, " (counts since the last print)\n");
+    fprintf(stderr, " (counts since the last print)\n[ps4-gnm] DMA_DATA that drained the GPU, by source -> destination (up to 8 bytes / up to 256 / more):");
+    static const char *const kKind[3] = {"memory", "GDS", "fill"};
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 2; b++) {
+            const uint64_t x = g_dma_drains[a][b][0].exchange(0), y = g_dma_drains[a][b][1].exchange(0), z = g_dma_drains[a][b][2].exchange(0);
+            if (x || y || z) fprintf(stderr, " %s->%s %llu/%llu/%llu", kKind[a], b ? "GDS" : "memory", (unsigned long long)x, (unsigned long long)y, (unsigned long long)z);
+        }
+    fprintf(stderr, "\n");
 }
 
 static void RaiseInterrupt(uint32_t irq_id, const char *src) {
@@ -634,6 +646,7 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
                         dst_gds ? p[3] : dst, n, CpQueue()))
         return;
     ps4draw::GmCpSync(CpQueue());
+    CountDmaDrain(src_sel == 2 ? 2 : (src_gds ? 1 : 0), dst_gds, n);
     SyncGpu(4);
     if (src_sel == 2) {
         uint32_t v = p[1];
