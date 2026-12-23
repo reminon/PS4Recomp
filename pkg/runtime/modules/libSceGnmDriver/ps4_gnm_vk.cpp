@@ -71,6 +71,7 @@ struct Renderer {
     VkCommandBuffer open_cmd = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> in_flight_cmds; // submitted, freed when their value completes
     std::vector<std::pair<uint64_t, VkCommandBuffer>> cmd_values;
+    std::vector<VkCommandBuffer> reapable; // completed command buffers, freed by the recording thread (see FreeReapable)
     std::deque<Action> actions;
     bool runner_active = false; // an action is running (one at a time, in order)
     bool stalled = false;       // the next submission waits for `gate`
@@ -120,16 +121,26 @@ void RunDue() {
     R.cv.notify_all();
 }
 
-// Frees the command buffers of completed submissions (under mu).
+// Moves the command buffers of completed submissions to the list that FreeReapable frees (under mu). The completion thread
+// must not free them itself: the command pool is externally synchronized with every vkCmd* recorded into a buffer of that pool,
+// and the recording thread records without holding mu, so a free from this thread raced with the recording (a crash inside
+// the driver's vkFreeCommandBuffers on Adreno after a long run).
 void ReapCmds(uint64_t done) {
     size_t kept = 0;
     for (auto& cv : R.cmd_values) {
         if (cv.first <= done)
-            vkFreeCommandBuffers(R.vk->device, R.pool, 1, &cv.second);
+            R.reapable.push_back(cv.second);
         else
             R.cmd_values[kept++] = cv;
     }
     R.cmd_values.resize(kept);
+}
+
+// Frees the completed command buffers (under mu). Called by the thread that records, between two command buffers, and at
+// shutdown once no thread records.
+void FreeReapable() {
+    for (VkCommandBuffer c : R.reapable) vkFreeCommandBuffers(R.vk->device, R.pool, 1, &c);
+    R.reapable.clear();
 }
 
 void CompletionLoop() {
@@ -235,6 +246,7 @@ VkCommandBuffer Cmd() {
     if (!R.enabled.load(std::memory_order_acquire)) return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> lk(R.mu);
     if (R.open_cmd != VK_NULL_HANDLE) return R.open_cmd;
+    FreeReapable();
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = R.pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -332,6 +344,7 @@ void Shutdown() {
     {
         std::lock_guard<std::mutex> lk(R.mu);
         ReapCmds(~0ull);
+        FreeReapable();
         // Whatever is left waits for work that never completed: it runs now rather than never.
         std::deque<Action> rest;
         rest.swap(R.actions);

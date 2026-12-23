@@ -211,12 +211,13 @@ DrawState D;
 // ---- Helpers --------------------------------------------------------------------------------------
 
 // Time spent inside the draw path, split by part; printed with the draw stats.
-enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfHead, kProfPre, kProfIndex, kProfVertex, kProfPass, kProfRecord, kProfIdxRead, kProfIdxExpand, kProfIdxCopy, kProfParts };
+enum ProfPart { kProfDraw, kProfHash, kProfCopy, kProfFlat, kProfShader, kProfBind, kProfPipe, kProfSampled, kProfHead, kProfPre, kProfIndex, kProfVertex, kProfPass, kProfRecord, kProfIdxRead, kProfIdxExpand, kProfIdxCopy, kProfSetAlloc, kProfSetPool, kProfSetUpdate, kProfSamplerGet, kProfPush, kProfParts };
 const char* const kProfName[kProfParts] = {"whole draw call", "texture change hash", "guest buffer copy", "flat buffer build",
                                            "shader lookup", "descriptor binding (all of it)", "pipeline lookup", "texture view lookup",
                                            "start of draw (state decode, targets)", "stage setup before indices", "index buffers",
                                            "vertex buffers", "render pass begin", "rest (state and draw commands)", "index: reading guest indices",
-                                           "index: expanding quads/fans", "index: copying them to the arena"};
+                                           "index: expanding quads/fans", "index: copying them to the arena", "descriptor set allocation (whole)",
+                                           "descriptor pool creation", "descriptor set update", "sampler lookup", "push block copy"};
 struct Prof {
     uint64_t ns[kProfParts] = {}, calls[kProfParts] = {}, bytes[kProfParts] = {};
 };
@@ -657,6 +658,7 @@ VkDescriptorSet AllocSet(VkDescriptorSetLayout dsl) {
             pi.poolSizeCount = 4;
             pi.pPoolSizes = sizes;
             VkDescriptorPool p;
+            ProfScope prof(kProfSetPool);
             if (vkCreateDescriptorPool(D.vk->device, &pi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
             f.pools.push_back(p);
         }
@@ -1753,7 +1755,10 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
     std::vector<VkWriteDescriptorSet> writes;
     writes.reserve(s->bufs.size() + s->imgs.size() + s->smps.size() + 1);
 
-    out->set = AllocSet(s->dsl);
+    {
+        ProfScope prof(kProfSetAlloc);
+        out->set = AllocSet(s->dsl);
+    }
     if (!out->set) {
         NoteSkip(kSkipBind, "descriptor set", s->code_addr);
         return false;
@@ -1921,7 +1926,12 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
         const gcn_sampler_binding& b = s->smps[i];
         uint32_t ss[4] = {};
         const bool have = gcn_shader_fetch_sampler_sharp(s->sh, i, flat.data(), ss);
-        iinfo.push_back({GetSampler(ss, have, b.is_depth), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+        VkSampler smp;
+        {
+            ProfScope prof(kProfSamplerGet);
+            smp = GetSampler(ss, have, b.is_depth);
+        }
+        iinfo.push_back({smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = out->set;
         w.dstBinding = b.spirv_binding;
@@ -1932,10 +1942,14 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
     }
     if (s->has_push) {
         Slice sl;
+        ProfScope prof(kProfPush);
         if (!CopyBytes(&push, sizeof(push), &sl)) return false;
         add_buf(kPushBinding, sl);
     }
-    vkUpdateDescriptorSets(D.vk->device, (uint32_t)writes.size(), writes.data(), 0, nullptr);
+    {
+        ProfScope prof(kProfSetUpdate);
+        vkUpdateDescriptorSets(D.vk->device, (uint32_t)writes.size(), writes.data(), 0, nullptr);
+    }
     return true;
 }
 
