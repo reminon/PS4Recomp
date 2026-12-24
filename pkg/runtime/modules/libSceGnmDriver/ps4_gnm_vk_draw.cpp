@@ -1236,7 +1236,8 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
     // the view the shader wants must be one the image can give
     const bool ok_view = d3 ? vt == VK_IMAGE_VIEW_TYPE_3D
                         : cube ? (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
-                        : d1 ? (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+                        : d1 ? (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY || vt == VK_IMAGE_VIEW_TYPE_2D ||
+                                vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
                              : (vt == VK_IMAGE_VIEW_TYPE_2D || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
     if (!ok_view) {
         g_sv.why = "dummy: view type does not fit the image";
@@ -1346,7 +1347,9 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         t->bytes = lay.total_size;
         const VkExtent3D ext{img.width, img.height, d3 ? img.depth : 1};
         const uint32_t arr = d3 ? 1 : layers;
-        if (!CreateImage(d3 ? VK_IMAGE_TYPE_3D : d1 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, fmt, ext, levels, arr,
+        // a 1D texture the shader declares as a 2D image (the translator does) is a 2D image one texel high
+        const bool as_1d = d1 && (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY);
+        if (!CreateImage(d3 ? VK_IMAGE_TYPE_3D : as_1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, fmt, ext, levels, arr,
                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                          cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, &t->img, &t->mem)) {
             D.texes.erase(key);
