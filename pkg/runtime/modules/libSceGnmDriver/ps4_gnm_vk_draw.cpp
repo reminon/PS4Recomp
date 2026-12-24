@@ -198,7 +198,7 @@ struct DrawState {
     // Fast clear (CMASK): the guest clears a colour target by filling its CMASK memory; the clear is taken by the next
     // draw into the target (as ps4_gnm_draw.mm does), which clears the image to CB_COLOR*_CLEAR_WORD first.
     std::unordered_map<uint64_t, bool> meta; // CMASK address of a target drawn into -> a clear is pending
-    uint64_t fill_clears = 0, meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
+    uint64_t fills_emulated = 0, fill_clears = 0, meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
     bool pass_open = false;
     VkCommandBuffer pass_cmd = VK_NULL_HANDLE;
     std::string pass_key;
@@ -2349,6 +2349,60 @@ void NoteGuestFill(uint64_t addr, uint64_t size, uint32_t word0, uint32_t word1)
     D.meta_armed++;
 }
 
+// ---- compute fills (a game clears its render targets and CMASK with a compute shader) -------------------------------------------
+// Such a dispatch costs a GPU round trip (the result goes back to guest memory before the CP goes on) and copies of megabytes,
+// for a result the renderer only needs as "this memory was cleared to that value". The first dispatch of a fill runs as any
+// compute dispatch and its result is checked to be one 16-byte pattern repeated over the whole buffer; the same fill later (same
+// shader, same constants, same size) onto a render target or a CMASK is not run at all: the target is cleared on the GPU.
+struct FillSig {
+    uint64_t key = 0;
+    uint64_t dst = 0, bytes = 0;
+};
+struct FillPattern {
+    uint32_t w[4];
+};
+std::unordered_map<uint64_t, FillPattern> g_fill_cache;
+
+bool FillSignature(Shader* cs, const uint32_t ud[16], uint32_t x, uint32_t y, uint32_t z, FillSig* sig) {
+    if (!cs->imgs.empty() || cs->bufs.size() > 8) return false;
+    std::vector<uint32_t> flat(std::max<uint32_t>(cs->info.flatbuf_size_dw, 16));
+    gcn_shader_build_flatbuf(cs->sh, ud, ReadGuest, nullptr, flat.data(), flat.size());
+    uint64_t h = FnvT(cs->code_addr);
+    const uint32_t dims[3] = {x, y, z};
+    h = Fnv(dims, sizeof dims, h);
+    uint32_t stored = 0, reads = 0;
+    uint32_t wv[4] = {};
+    for (uint32_t i = 0; i < cs->bufs.size(); ++i) {
+        const gcn_buffer_binding& b = cs->bufs[i];
+        if (b.type == GCN_BUFFER_FLATBUF) continue;
+        if (b.type != GCN_BUFFER_GUEST) return false;
+        uint32_t v[4] = {};
+        BufferDesc bd;
+        if (!gcn_shader_fetch_buffer_sharp(cs->sh, i, flat.data(), cs->code_addr, v) || !ps4gnm::DecodeBuffer(v, &bd) || !bd.valid ||
+            !bd.size)
+            return false;
+        if (b.is_written) {
+            if (++stored > 1) return false;
+            memcpy(wv, v, sizeof wv);
+            sig->dst = bd.address;
+            sig->bytes = bd.size;
+        } else {
+            if ((++reads > 1 && cs->info.has_bitwise_xor) || bd.size > ps4gnm::kMaxFillValueBytes || !GuestRangeOk(bd.address, bd.size))
+                return false;
+            h = Fnv(&bd.size, sizeof bd.size, h);
+            h = Fnv(D.g->mem_base + bd.address, bd.size, h);
+        }
+    }
+    if (stored != 1) return false;
+    // the constants the shader gets in registers, without the words that name the destination
+    for (uint32_t& w : flat)
+        if (w == wv[0] || w == wv[1]) w = 0;
+    h = Fnv(flat.data(), flat.size() * 4, h);
+    h = Fnv(&sig->bytes, sizeof sig->bytes, h);
+    sig->key = h;
+    return true;
+}
+
 bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, uint32_t z) {
     if (!SetupDraw(ctx) || !x || !y || !z) return false;
     gcn_runtime_info rt{};
@@ -2363,6 +2417,16 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     if (cs->info.uses_guest_memory) return false;
     for (const auto& b : cs->bufs)
         if (b.type == GCN_BUFFER_SHARED_MEMORY || b.type == GCN_BUFFER_FAULT_BUFFER) return false;
+    FillSig fsig;
+    const bool fill_cand = FillSignature(cs, ud, x, y, z, &fsig);
+    if (fill_cand && (D.colors.count(fsig.dst) || D.meta.count(fsig.dst))) {
+        auto fit = g_fill_cache.find(fsig.key);
+        if (fit != g_fill_cache.end()) {
+            NoteGuestFill(fsig.dst, fsig.bytes, fit->second.w[0], fit->second.w[1]);
+            D.fills_emulated++;
+            return true;
+        }
+    }
     D.tick = D.draws;
     StageOut so;
     if (!BindStage(cs, ud, regs, &so, true)) return false;
@@ -2393,6 +2457,19 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
                 memcpy(w, wb.host, std::min<uint64_t>(wb.bytes, 8));
                 NoteGuestFill(wb.guest, wb.bytes, w[0], w[1]);
             }
+        if (fill_cand && so.write_back.size() == 1 && so.write_back[0].bytes >= 16 && so.write_back[0].bytes % 16 == 0 &&
+            so.write_back[0].bytes == std::min<uint64_t>(fsig.bytes, kMaxBufferCopy)) {
+            // learn the fill: one 16-byte pattern repeated over the whole buffer
+            const WriteBack& wb = so.write_back[0];
+            bool uniform = true;
+            for (uint64_t o = 16; o < wb.bytes && uniform; o += 16) uniform = memcmp(wb.host + o, wb.host, 16) == 0;
+            if (uniform) {
+                if (g_fill_cache.size() > 4096) g_fill_cache.clear();
+                FillPattern fp;
+                memcpy(fp.w, wb.host, 16);
+                g_fill_cache[fsig.key] = fp;
+            }
+        }
         for (WriteBack& wb : so.write_back) {
             uint8_t* dst = D.g->mem_base + wb.guest;
             const uint8_t* before = wb.before.data();
@@ -3460,6 +3537,7 @@ void PrintDrawStats() {
     DLOG("  fast clears: %llu guest fills seen, %llu armed a CMASK, %llu targets cleared\n", (unsigned long long)D.meta_fills,
          (unsigned long long)D.meta_armed, (unsigned long long)D.meta_taken);
     DLOG("  guest fills that cleared a whole render target on the GPU: %llu\n", (unsigned long long)D.fill_clears);
+    DLOG("  compute fills of a render target or CMASK done without running the shader: %llu\n", (unsigned long long)D.fills_emulated);
     DLOG("  depth/stencil clears by DB_RENDER_CONTROL: %llu\n", (unsigned long long)D.depth_clears);
     if (g_tex_checked) DLOG("  exact texture check: %llu binds of small textures checked, %llu stale\n", (unsigned long long)g_tex_checked, (unsigned long long)g_tex_stale);
     DLOG("  compute dispatches run: %llu, words written back to guest memory: %llu\n", (unsigned long long)D.compute_runs,
