@@ -1947,6 +1947,17 @@ struct WriteBack {
     std::vector<uint8_t> before;
 };
 
+// The snapshots of written buffers are recycled: a fresh vector of some megabytes per dispatch costs page faults and clearing.
+std::vector<std::vector<uint8_t>> g_before_pool;
+void TakeBeforeBuffer(std::vector<uint8_t>* v) {
+    if (g_before_pool.empty()) return;
+    *v = std::move(g_before_pool.back());
+    g_before_pool.pop_back();
+}
+void GiveBackBeforeBuffer(std::vector<uint8_t>* v) {
+    if (g_before_pool.size() < 8 && v->capacity() <= (16u << 20)) g_before_pool.push_back(std::move(*v));
+}
+
 struct StageOut {
     std::vector<WriteBack> write_back;
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -2037,6 +2048,7 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
                     wb.guest = bd.address;
                     wb.bytes = std::min<uint64_t>({(uint64_t)bd.size, (uint64_t)kMaxBufferCopy, D.g->mem_size - bd.address});
                     wb.host = sl.host;
+                    TakeBeforeBuffer(&wb.before);
                     wb.before.assign(sl.host, sl.host + wb.bytes);
                     out->write_back.push_back(std::move(wb));
                 }
@@ -2348,14 +2360,27 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         if (ps4gnm::IsBufferFill(cs->bufs, !cs->imgs.empty(), cs->info.has_bitwise_xor,
                                  [](const auto& b) { return b.type == GCN_BUFFER_GUEST; }, [](uint32_t) { return 0u; }))
             for (const WriteBack& wb : so.write_back) NoteGuestFill(wb.guest, wb.bytes);
-        for (const WriteBack& wb : so.write_back) {
+        for (WriteBack& wb : so.write_back) {
             uint8_t* dst = D.g->mem_base + wb.guest;
-            for (uint64_t o = 0; o + 4 <= wb.bytes; o += 4) {
-                if (memcmp(wb.host + o, wb.before.data() + o, 4) != 0) {
-                    memcpy(dst + o, wb.host + o, 4);
-                    ++changed;
+            const uint8_t* before = wb.before.data();
+            // Most buffers come back unchanged: skip equal 256-byte blocks with one vectorised compare and look at words
+            // only inside the blocks that differ.
+            for (uint64_t o = 0; o + 4 <= wb.bytes;) {
+                const uint64_t blk = std::min<uint64_t>(256, wb.bytes - o);
+                if (memcmp(wb.host + o, before + o, (size_t)blk) == 0) {
+                    o += blk;
+                    continue;
                 }
+                const uint64_t end = o + (blk & ~3ull);
+                for (; o < end; o += 4) {
+                    if (memcmp(wb.host + o, before + o, 4) != 0) {
+                        memcpy(dst + o, wb.host + o, 4);
+                        ++changed;
+                    }
+                }
+                o = end + (blk & 3u);
             }
+            GiveBackBeforeBuffer(&wb.before);
         }
         D.compute_runs++;
         D.compute_words_back += changed;
