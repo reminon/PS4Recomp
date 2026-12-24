@@ -283,6 +283,7 @@ void NoteSkip(Skip s, const char* what, uint64_t addr = 0) {
              logged[s] == 3 ? " (no more of this reason logged)" : "");
 }
 
+uint64_t g_alloc_bytes = 0, g_alloc_failed = 0;
 bool AllocMemory(const VkMemoryRequirements& rq, VkMemoryPropertyFlags want, VkMemoryPropertyFlags fallback,
                  VkDeviceMemory* out) {
     uint32_t type;
@@ -292,7 +293,14 @@ bool AllocMemory(const VkMemoryRequirements& rq, VkMemoryPropertyFlags want, VkM
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = rq.size;
     ai.memoryTypeIndex = type;
-    return vkAllocateMemory(D.vk->device, &ai, nullptr, out) == VK_SUCCESS;
+    const VkResult r = vkAllocateMemory(D.vk->device, &ai, nullptr, out);
+    if (r == VK_SUCCESS) {
+        g_alloc_bytes += rq.size;
+        return true;
+    }
+    ++g_alloc_failed;
+    if (g_alloc_failed <= 8) DLOG("device memory allocation of %llu bytes failed: VkResult %d\n", (unsigned long long)rq.size, (int)r);
+    return false;
 }
 
 bool MakeHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Chunk* c) {
@@ -3275,6 +3283,58 @@ void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info) {
 // Debug: PS4_VK_DUMP_FRAME=<n> in env.txt writes every colour target the renderer knows, at the n-th presented frame, to
 // PS4_VK_DUMP_DIR (default /sdcard/PS4Recomp) as a quarter-size PPM, and logs each target's per-channel minimum, maximum and
 // mean (the values as the format stores them, so floats above 1 show). It is how an intermediate pass that goes wrong is found.
+// Mean of the small half-float colour targets (the game's luminance chain), read back for the stats: they show whether the
+// scene brightness the game adapts to drifts.
+float HalfToFloat(uint16_t h) {
+    const uint32_t e = (h >> 10) & 31, m = h & 1023;
+    float f;
+    if (e == 0) f = std::ldexp((float)m, -24);
+    else if (e == 31) f = m ? NAN : INFINITY;
+    else f = std::ldexp((float)(m + 1024), (int)e - 25);
+    return (h & 0x8000) ? -f : f;
+}
+
+void LogSmallTargets() {
+    for (auto& kv : D.colors) {
+        Target* t = kv.second.get();
+        if (!t || t->fmt != VK_FORMAT_R16G16B16A16_SFLOAT || t->w > 256 || t->h > 256 || t->samples != 1 || t->layers != 1 || t->volume) continue;
+        const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * 8;
+        if (g_readback.size < bytes) {
+            FreeChunk(g_readback);
+            if (!MakeHostBuffer(bytes + (bytes >> 2), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_readback)) return;
+        }
+        VkCommandBuffer cmd = Cmd();
+        if (!cmd) return;
+        EndPass(cmd, 12);
+        Barrier(cmd);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {t->w, t->h, 1};
+        vkCmdCopyImageToBuffer(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, g_readback.buf, 1, &r);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        D.written_since_barrier = false;
+        ps4draw::Flush(true);
+        const uint16_t* h = (const uint16_t*)g_readback.map;
+        double sum[4] = {};
+        uint64_t nan = 0, inf = 0;
+        const size_t n = (size_t)t->w * t->h;
+        for (size_t i = 0; i < n; ++i)
+            for (int c = 0; c < 4; ++c) {
+                const float v = HalfToFloat(h[i * 4 + c]);
+                if (std::isnan(v)) ++nan;
+                else if (std::isinf(v)) ++inf;
+                else sum[c] += v;
+            }
+        DLOG("  small target 0x%llx %ux%u: mean %.4f %.4f %.4f %.4f, %llu NaN, %llu Inf\n", (unsigned long long)kv.first, t->w, t->h,
+             sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, (unsigned long long)nan, (unsigned long long)inf);
+    }
+    DLOG("  device memory for images and buffers allocated so far: %.1f MB, %llu allocations failed; %zu colour targets, %zu depth targets, %zu textures\n",
+         g_alloc_bytes / 1048576.0, (unsigned long long)g_alloc_failed, D.colors.size(), D.depths.size(), D.texes.size());
+}
+
 void DumpTargets() {
     struct One {
         Target* t;
@@ -3442,6 +3502,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                      (wall_ms - flush_ms - present_ms) / 120);
                 flush_ms = present_ms = 0;
                 window_start = t_done;
+                LogSmallTargets();
                 PrintDrawStats();
             }
             return true;
