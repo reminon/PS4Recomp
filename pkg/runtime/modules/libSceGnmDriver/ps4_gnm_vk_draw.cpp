@@ -2445,6 +2445,11 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         auto fit = g_fill_cache.find(fsig.key);
         if (fit != g_fill_cache.end()) {
             NoteGuestFill(fsig.dst, fsig.bytes, fit->second.w[0], fit->second.w[1]);
+            // The guest memory gets what the shader would have stored: other shaders read these buffers (a game that
+            // accumulates into a buffer it clears every frame), and a texture made over it sees the same bytes.
+            const uint64_t n = std::min<uint64_t>({fsig.bytes, kMaxBufferCopy, D.g->mem_size - fsig.dst}) & ~15ull;
+            uint8_t* dst = D.g->mem_base + fsig.dst;
+            for (uint64_t o = 0; o < n; o += 16) memcpy(dst + o, fit->second.w, 16);
             D.fills_emulated++;
             return true;
         }
