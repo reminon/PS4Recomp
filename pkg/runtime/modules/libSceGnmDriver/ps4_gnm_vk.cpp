@@ -472,9 +472,9 @@ void DebugReleaseGpu() {
 
 // ---- Guest memory --------------------------------------------------------------------------------
 
-void NotifyGuestWrite(uint64_t addr, uint64_t size, bool is_fill, uint32_t, bool) {
+void NotifyGuestWrite(uint64_t addr, uint64_t size, bool is_fill, uint32_t fill_value, bool) {
     // The renderer keeps no copy of guest memory, so only a fill matters: it may be a CMASK clear (a fast clear).
-    if (is_fill) vkr::NoteGuestFill(addr, size);
+    if (is_fill) vkr::NoteGuestFill(addr, size, fill_value, fill_value);
 }
 
 uint8_t* Gds() { return g_gds; }

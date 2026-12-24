@@ -198,7 +198,7 @@ struct DrawState {
     // Fast clear (CMASK): the guest clears a colour target by filling its CMASK memory; the clear is taken by the next
     // draw into the target (as ps4_gnm_draw.mm does), which clears the image to CB_COLOR*_CLEAR_WORD first.
     std::unordered_map<uint64_t, bool> meta; // CMASK address of a target drawn into -> a clear is pending
-    uint64_t meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
+    uint64_t fill_clears = 0, meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
     bool pass_open = false;
     VkCommandBuffer pass_cmd = VK_NULL_HANDLE;
     std::string pass_key;
@@ -2308,13 +2308,39 @@ VkPipeline GetComputePipeline(Shader* cs, VkPipelineLayout layout) {
 // (which the draws after it sample). false: not implemented for this program (the caller notes the skip).
 // The guest filled [addr, addr + size) (a CP DMA fill, or a compute shader that only stores): when that is the CMASK of a target
 // the renderer draws into, the target's next draw clears it.
-void NoteGuestFill(uint64_t addr, uint64_t size) {
+// A fill that covers a whole colour target the renderer keeps on the GPU is that target being cleared (a game that clears its
+// scene buffers with a compute shader or a DMA fill): the GPU image gets the same clear, in order with the draws around it.
+// word0 and word1 are the first 8 bytes of what the guest wrote.
+static void ClearTargetByFill(uint64_t addr, uint64_t size, uint32_t word0, uint32_t word1) {
+    auto it = D.colors.find(addr);
+    if (it == D.colors.end()) return;
+    Target* t = it->second.get();
+    if (!t || t->depth || t->samples != 1 || t->layers != 1 || t->volume || !t->img) return;
+    const uint32_t bpp = TargetBytesPerPixel(t->fmt);
+    if (!bpp || size < (uint64_t)t->w * t->h * bpp) return;
+    VkClearColorValue cv{};
+    if (!ps4vkclear::ClearColorFor(t->fmt, word0, word1, &cv)) return;
+    VkCommandBuffer cmd = Cmd();
+    if (!cmd) return;
+    EndPass(cmd, 10);
+    const VkImageSubresourceRange rg{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg);
+    Barrier(cmd);
+    D.fill_clears++;
+    static int logged;
+    if (logged++ < 12)
+        DLOG("guest fill over target 0x%llx %ux%u (VkFormat %d): cleared to words 0x%08x 0x%08x\n", (unsigned long long)addr, t->w, t->h,
+             (int)t->fmt, word0, word1);
+}
+
+void NoteGuestFill(uint64_t addr, uint64_t size, uint32_t word0, uint32_t word1) {
     D.meta_fills++;
     auto it = D.meta.find(addr);
     static int logged;
     if (logged++ < 24)
         DLOG("guest fill 0x%llx, %llu bytes: %s\n", (unsigned long long)addr, (unsigned long long)size,
              it != D.meta.end() ? "a CMASK, fast clear armed" : "not a known CMASK");
+    ClearTargetByFill(addr, size, word0, word1);
     if (it == D.meta.end()) return;
     it->second = true;
     D.meta_armed++;
@@ -2359,7 +2385,11 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         // a shader that only stores into a guest buffer is a fill; one over a CMASK is a fast clear
         if (ps4gnm::IsBufferFill(cs->bufs, !cs->imgs.empty(), cs->info.has_bitwise_xor,
                                  [](const auto& b) { return b.type == GCN_BUFFER_GUEST; }, [](uint32_t) { return 0u; }))
-            for (const WriteBack& wb : so.write_back) NoteGuestFill(wb.guest, wb.bytes);
+            for (const WriteBack& wb : so.write_back) {
+                uint32_t w[2] = {};
+                memcpy(w, wb.host, std::min<uint64_t>(wb.bytes, 8));
+                NoteGuestFill(wb.guest, wb.bytes, w[0], w[1]);
+            }
         for (WriteBack& wb : so.write_back) {
             uint8_t* dst = D.g->mem_base + wb.guest;
             const uint8_t* before = wb.before.data();
@@ -3426,6 +3456,7 @@ void PrintDrawStats() {
             (unsigned long long)g_vk_skipped_work.load());
     DLOG("  fast clears: %llu guest fills seen, %llu armed a CMASK, %llu targets cleared\n", (unsigned long long)D.meta_fills,
          (unsigned long long)D.meta_armed, (unsigned long long)D.meta_taken);
+    DLOG("  guest fills that cleared a whole render target on the GPU: %llu\n", (unsigned long long)D.fill_clears);
     DLOG("  depth/stencil clears by DB_RENDER_CONTROL: %llu\n", (unsigned long long)D.depth_clears);
     if (g_tex_checked) DLOG("  exact texture check: %llu binds of small textures checked, %llu stale\n", (unsigned long long)g_tex_checked, (unsigned long long)g_tex_stale);
     DLOG("  compute dispatches run: %llu, words written back to guest memory: %llu\n", (unsigned long long)D.compute_runs,
