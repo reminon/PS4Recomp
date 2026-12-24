@@ -197,8 +197,11 @@ struct DrawState {
     // the open render pass (dynamic rendering) of the open command buffer
     // Fast clear (CMASK): the guest clears a colour target by filling its CMASK memory; the clear is taken by the next
     // draw into the target (as ps4_gnm_draw.mm does), which clears the image to CB_COLOR*_CLEAR_WORD first.
+    // HTILE of the depth targets drawn into: HTILE address -> where that depth target is and what a cleared HTILE means for it.
+    struct HtileRef { uint64_t z = 0; float depth = 1.0f; uint32_t stencil = 0; };
+    std::unordered_map<uint64_t, HtileRef> htiles;
     std::unordered_map<uint64_t, bool> meta; // CMASK address of a target drawn into -> a clear is pending
-    uint64_t fills_emulated = 0, fill_clears = 0, meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
+    uint64_t htile_clears = 0, fills_emulated = 0, fill_clears = 0, meta_fills = 0, meta_armed = 0, meta_taken = 0, depth_clears = 0, depth_epoch = 0;
     bool pass_open = false;
     VkCommandBuffer pass_cmd = VK_NULL_HANDLE;
     std::string pass_key;
@@ -2315,6 +2318,25 @@ VkPipeline GetComputePipeline(Shader* cs, VkPipelineLayout layout) {
 // scene buffers with a compute shader or a DMA fill): the GPU image gets the same clear, in order with the draws around it.
 // word0 and word1 are the first 8 bytes of what the guest wrote.
 static void ClearTargetByFill(uint64_t addr, uint64_t size, uint32_t word0, uint32_t word1) {
+    // The HTILE of a depth target: the guest filling it is the depth buffer being cleared (a fast clear), whatever the draws
+    // that follow do with depth tests.
+    if (auto hit = D.htiles.find(addr); hit != D.htiles.end()) {
+        auto dit = D.depths.find(hit->second.z);
+        Target* d = dit == D.depths.end() ? nullptr : dit->second.get();
+        if (d && d->img && d->samples >= 1) {
+            VkCommandBuffer cmd = Cmd();
+            if (cmd) {
+                EndPass(cmd, 10);
+                const VkImageSubresourceRange rg{AspectOf(d->fmt), 0, 1, 0, 1};
+                VkClearDepthStencilValue z{hit->second.depth, hit->second.stencil};
+                vkCmdClearDepthStencilImage(cmd, d->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
+                Barrier(cmd);
+                d->touched = ++D.depth_epoch;
+                D.htile_clears++;
+            }
+        }
+        return;
+    }
     auto it = D.colors.find(addr);
     if (it == D.colors.end()) return;
     Target* t = it->second.get();
@@ -2419,7 +2441,7 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
         if (b.type == GCN_BUFFER_SHARED_MEMORY || b.type == GCN_BUFFER_FAULT_BUFFER) return false;
     FillSig fsig;
     const bool fill_cand = FillSignature(cs, ud, x, y, z, &fsig);
-    if (fill_cand && (D.colors.count(fsig.dst) || D.meta.count(fsig.dst))) {
+    if (fill_cand && (D.colors.count(fsig.dst) || D.meta.count(fsig.dst) || D.htiles.count(fsig.dst))) {
         auto fit = g_fill_cache.find(fsig.key);
         if (fit != g_fill_cache.end()) {
             NoteGuestFill(fsig.dst, fsig.bytes, fit->second.w[0], fit->second.w[1]);
@@ -2634,6 +2656,12 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         for (uint32_t i = 0; i < 8; ++i)
             if (colors[i]) { dsamples = colors[i]->samples; break; }
         depth = GetTarget(D.depths, a, dfmt, w, h, true, dsamples);
+        if (depth && rs.depth.htile_enable && rs.depth.htile_address) {
+            DrawState::HtileRef& hr = D.htiles[rs.depth.htile_address];
+            hr.z = depth->addr;
+            hr.depth = rs.depth.depth_clear;
+            hr.stencil = rs.depth.stencil_clear;
+        }
         if (depth && rs.depth.StencilValid()) depth->stencil_addr = rs.depth.stencil_write_address ? rs.depth.stencil_write_address : rs.depth.stencil_read_address;
         if (depth) {
             area_w = std::min(area_w, w);
@@ -3537,6 +3565,7 @@ void PrintDrawStats() {
     DLOG("  fast clears: %llu guest fills seen, %llu armed a CMASK, %llu targets cleared\n", (unsigned long long)D.meta_fills,
          (unsigned long long)D.meta_armed, (unsigned long long)D.meta_taken);
     DLOG("  guest fills that cleared a whole render target on the GPU: %llu\n", (unsigned long long)D.fill_clears);
+    DLOG("  depth buffers cleared by a guest fill of their HTILE: %llu\n", (unsigned long long)D.htile_clears);
     DLOG("  compute fills of a render target or CMASK done without running the shader: %llu\n", (unsigned long long)D.fills_emulated);
     DLOG("  depth/stencil clears by DB_RENDER_CONTROL: %llu\n", (unsigned long long)D.depth_clears);
     if (g_tex_checked) DLOG("  exact texture check: %llu binds of small textures checked, %llu stale\n", (unsigned long long)g_tex_checked, (unsigned long long)g_tex_stale);
