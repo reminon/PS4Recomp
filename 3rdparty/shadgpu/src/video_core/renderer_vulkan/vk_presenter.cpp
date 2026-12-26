@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -945,12 +946,18 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         { // Draw the game: scaled blit of the flip frame, letterboxed, into the swapchain image.
             // ps4recomp: shadPS4 draws the frame through ImGui windows; the Android build has no UI layer.
             SetExpectedGameSize(static_cast<s32>(extent.width), static_cast<s32>(extent.height));
-            const vk::ClearColorValue black{std::array<float, 4>{0.f, 0.f, 0.f, 1.f}};
+            // PS4_GPU_PRESENT_TEST=1 presents a solid orange screen instead of the game, to tell
+            // a swapchain or compositor fault from a fault in the frame.
+            static const bool present_test = std::getenv("PS4_GPU_PRESENT_TEST") != nullptr;
+            const vk::ClearColorValue black{present_test
+                                                ? std::array<float, 4>{1.f, 0.5f, 0.f, 1.f}
+                                                : std::array<float, 4>{0.f, 0.f, 0.f, 1.f}};
             const vk::ImageSubresourceRange color_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
             cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
                                    color_range);
             const auto blit = MakeImageBlitFit(frame->width, frame->height, extent.width,
                                                extent.height);
+            if (!present_test)
             cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
                              vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
         }
