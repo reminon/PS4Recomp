@@ -5,6 +5,15 @@
 #include "ps4_log.h"
 #include "ps4_quit.h"
 #include "ps4_platform.h"
+#include "ps4_shadgpu.h"
+#if defined(__linux__)
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#include <fcntl.h>
+#include <linux/falloc.h>
+#include <sys/syscall.h>
+#endif
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -107,7 +116,29 @@ static void crash_report_host_registers(const void *ucontext) {
 #endif
 }
 
+
+// With PS4_GPU=shadgpu (and on Android) guest memory is a shared mapping of a memory file, seen twice:
+// at mem_base, which guest code uses, and at the guest addresses themselves (the identity view), which
+// the GPU library reads and writes as host pointers. Write tracking protects the mem_base view only.
+int g_guest_identity_view = 0;
+static int g_guest_memfd = -1;
+
+// Gives the pages of guest [addr, addr+len) back to the host and makes them read as zero.
+void recomp_guest_decommit(GuestContext *ctx, uint64_t addr, size_t len) {
+  if (!ctx || !ctx->mem_base || addr >= ctx->mem_size || len > ctx->mem_size - addr) return;
+#if defined(__linux__)
+  if (g_guest_memfd >= 0) {
+    syscall(SYS_fallocate, g_guest_memfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (long long)addr,
+            (long long)len);
+    return;
+  }
+#endif
+  madvise(ctx->mem_base + addr, len, MADV_DONTNEED);
+}
+
 static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
+  // A page the GPU stack tracks (PS4_GPU=shadgpu): handled, the access runs again.
+  if ((sig == SIGSEGV || sig == SIGBUS) && ps4_shadgpu_fault(ucontext, si->si_addr)) return;
   g_crashing = 1; // before exit(1): the exit handlers it runs skip their waits
   ps4_log_drain_sync(1.0); // pending output first, so the FATAL report below is not lost
   if (g_current_ctx) {
@@ -418,11 +449,56 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
   const int size_is_default = (guest_mem_sz == 0x20000000000ULL) && !getenv("PS4_RECOMP_MEM");
   const size_t floor_sz = (image_size + 0x20000ULL > 0x100000000ULL) ? image_size + 0x20000ULL : 0x100000000ULL;
   uint8_t *mem = (uint8_t *)MAP_FAILED;
+#if defined(__ANDROID__)
+  const char *gpu_env = getenv("PS4_GPU");
+  const int want_identity = gpu_env && strcmp(gpu_env, "shadgpu") == 0;
+#else
+  const int want_identity = 0;
+#endif
   for (;;) {
+    int memfd = -1;
+    int map_flags = MAP_ANON | MAP_PRIVATE | MAP_NORESERVE;
+    if (want_identity) {
+#if defined(__linux__)
+      memfd = (int)syscall(SYS_memfd_create, "ps4-guest-memory", 0u);
+      if (memfd >= 0 && ftruncate(memfd, (off_t)guest_mem_sz) != 0) {
+        close(memfd);
+        memfd = -1;
+      }
+#endif
+      if (memfd >= 0) map_flags = MAP_SHARED | MAP_NORESERVE;
+    }
     mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
-                          MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+                          map_flags, memfd, 0);
     int err = errno;
-    if (mem != MAP_FAILED && (uintptr_t)mem >= guest_mem_sz) break;
+    if (mem != MAP_FAILED && (uintptr_t)mem >= guest_mem_sz) {
+      if (memfd >= 0) {
+        // The identity view: guest address a is also host address a. Page 0 up to 0x10000 stay free.
+        void *iv = mmap((void *)0x10000, guest_mem_sz - 0x10000, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, memfd, 0x10000);
+        if (iv == (void *)0x10000) {
+          g_guest_memfd = memfd;
+          g_guest_identity_view = 1;
+          fprintf(stderr, "[ps4-recomp] guest memory has an identity view at 0x10000 (PS4_GPU=shadgpu)\n");
+        } else {
+          if (iv != MAP_FAILED) munmap(iv, guest_mem_sz - 0x10000);
+          fprintf(stderr, "[ps4-recomp] identity view of guest memory failed (%s); using private memory\n",
+                  iv == MAP_FAILED ? strerror(errno) : "wrong address");
+          munmap(mem, guest_mem_sz);
+          close(memfd);
+          memfd = -1;
+          mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
+                                MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+          err = errno;
+          if (mem == MAP_FAILED || (uintptr_t)mem < guest_mem_sz) {
+            if (mem != MAP_FAILED) munmap(mem, guest_mem_sz);
+            mem = (uint8_t *)MAP_FAILED;
+            goto map_retry;
+          }
+        }
+      }
+      break;
+    }
     if (mem != MAP_FAILED) {
       fprintf(stderr, "[ps4-recomp] guest memory at host %p overlaps guest addresses below 0x%llx\n",
               (void *)mem, (unsigned long long)guest_mem_sz);
@@ -433,6 +509,8 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
       fprintf(stderr, "[ps4-recomp] mmap of 0x%llx bytes of guest memory failed: %s\n",
               (unsigned long long)guest_mem_sz, strerror(err));
     }
+  map_retry:
+    if (memfd >= 0) close(memfd);
     if (!size_is_default || guest_mem_sz / 2 < floor_sz) {
       free(ctx);
       return NULL;
@@ -697,8 +775,15 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
   if (sz > 0) {
     // Mapped, not read: pages the game does not write stay backed by the file, so macOS can drop
     // them under memory pressure instead of compressing or swapping them.
-    if (mmap(ctx->mem_base, image_sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fileno(fp), 0) ==
-        MAP_FAILED) {
+    if (g_guest_identity_view) {
+      // A private file mapping would not be seen through the identity view: read the image in.
+      if (pread(fileno(fp), ctx->mem_base, image_sz, 0) != (ssize_t)image_sz) {
+        fprintf(stderr, "[ps4-recomp] Failed to read %s: %s\n", path, strerror(errno));
+        fclose(fp);
+        return NULL;
+      }
+    } else if (mmap(ctx->mem_base, image_sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fileno(fp), 0) ==
+               MAP_FAILED) {
       fprintf(stderr, "[ps4-recomp] Failed to map %s: %s\n", path, strerror(errno));
       fclose(fp);
       return NULL;
@@ -1707,7 +1792,7 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
     ps4_direct_mem_on_unmap(proc, ranges[i].addr, ranges[i].size);
     if (proc->mem_base && ranges[i].addr + ranges[i].size <= proc->mem_size) {
 #if defined(__APPLE__) || defined(__linux__)
-      madvise(proc->mem_base + ranges[i].addr, ranges[i].size, MADV_DONTNEED);
+      recomp_guest_decommit(proc, ranges[i].addr, ranges[i].size);
 #endif
     }
   }

@@ -45,3 +45,27 @@ Nothing here can be compiled in the cloud sandbox; each phase is verified by the
   19 of 42 video_core/gnmdriver/videoout files compile. Remaining: window/presenter/swapchain/instance/platform
   (SDL, input, devtools, imgui layers: to be replaced by an Android presenter on our surface), host shader
   headers (glslang), renderdoc, miniz, a few kernel headers.
+
+## Update (Dec 26, wired in)
+
+State: the library builds on the host (all video_core, GnmDriver, VideoOut and shim sources compile and archive);
+the NDK build and the runtime glue are written but not yet built with the NDK.
+
+- Build: `scripts/build-android-shadgpu.sh` (runs `scripts/fetch-shadgpu-deps.sh`, needs host `glslang`) installs
+  `3rdparty/shadgpu/libshadgpu_android_arm64.a`. The CLI links it before the translator when the file exists.
+- Switch: `PS4_GPU=shadgpu` in the environment. Without it, or without the library, nothing changes.
+- Memory: with the switch, `recomp_init_runtime` backs guest memory with a memfd and maps it twice: at `mem_base`
+  (guest code) and at the guest addresses (identity view, 0x10000 up). `recomp_guest_decommit` punches holes in the
+  memfd where the runtime used `madvise(MADV_DONTNEED)`. The program image is read in instead of file-mapped. If the
+  identity view cannot be placed, the process falls back to private memory and the built-in renderer.
+- Write tracking: `Core::AddressSpace::Protect` calls the host, which `mprotect`s the `mem_base` view only. The
+  runtime's SIGSEGV handler first offers the fault (translated to a guest address) to `shadgpu_handle_fault`, which
+  runs the page manager's handler (arm64 write detection added to `common/signal_context.cpp`).
+- Routing: `SHADGPU_FORWARD(nid)` is the first statement of 157 `shim_sceGnm*` / `shim_sceVideoOut*` shims
+  (generated from the `LIB_FUNCTION` table). It calls the library function with the guest argument registers
+  (x0-x7 from rdi..r9 and two stack words, d0-d7 from xmm0-7, four more stack words). Functions the library does not
+  register (debugger, SPM, SQTT, SDMA, coredump, `Func_*`) keep their old shims.
+- Events: `ps4_equeue_{exists,add_event,remove_event,trigger_event}` back `Libraries::Kernel::EqueueInternal`.
+- Presentation: the library blits to the `ANativeWindow` from `ps4_android_window_acquire` (waits up to 30 s).
+- Unverified: everything on a device. Open: sceKernel time/process/userservice stubs are minimal, the Presenter has
+  no overlay, the identity view needs 2x the virtual address space (the runtime already halves its default size).

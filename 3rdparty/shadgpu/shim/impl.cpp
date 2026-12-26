@@ -11,13 +11,14 @@
 #include <unistd.h>
 #include <sys/resource.h>
 
-#include "bridge/shadgpu_host.h"
+#include "shadgpu_host.h"
 #include "common/path_util.h"
 #include "common/thread.h"
 #include "core/libraries/kernel/equeue.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/time.h"
 #include "core/memory.h"
+#include "core/signals.h"
 #include "video_core/renderdoc.h"
 
 static ShadgpuHost g_host{};
@@ -76,27 +77,68 @@ void MemoryManager::InvalidateMemory(VAddr, u64) {}
 
 namespace Libraries::Kernel {
 bool EqueueInternal::AddEvent(EqueueEvent& event) {
+    if (!g_host.equeue_add_event) {
+        return false;
+    }
+    const auto& ev = event.event;
+    g_host.equeue_add_event(static_cast<int32_t>(m_handle), ev.ident, static_cast<s16>(ev.filter),
+                            ev.flags, ev.fflags, static_cast<int64_t>(ev.data),
+                            reinterpret_cast<u64>(ev.udata));
     std::scoped_lock lock{m_mutex};
+    std::erase_if(m_events, [&](const EqueueEvent& e) { return e == event; });
     m_events.push_back(std::move(event));
     return true;
 }
 bool EqueueInternal::RemoveEvent(u64 id, s16 filter) {
-    std::scoped_lock lock{m_mutex};
-    const auto it = std::find_if(m_events.begin(), m_events.end(), [&](const EqueueEvent& e) {
-        return e.event.ident == id && static_cast<s16>(e.event.filter) == filter;
-    });
-    if (it == m_events.end()) {
-        return false;
+    {
+        std::scoped_lock lock{m_mutex};
+        std::erase_if(m_events, [&](const EqueueEvent& e) {
+            return e.event.ident == id && static_cast<s16>(e.event.filter) == filter;
+        });
     }
-    m_events.erase(it);
-    return true;
+    return g_host.equeue_remove_event &&
+           g_host.equeue_remove_event(static_cast<int32_t>(m_handle), id, filter) != 0;
 }
 bool EqueueInternal::TriggerEvent(u64 ident, s16 filter, void* trigger_data) {
-    return g_host.trigger_event &&
-           g_host.trigger_event(static_cast<int64_t>(m_handle), ident, filter, trigger_data) != 0;
+    if (!g_host.equeue_trigger_event) {
+        return false;
+    }
+    // The event data as shadPS4's EqueueEvent computes it for each filter.
+    int64_t data = 0;
+    {
+        std::scoped_lock lock{m_mutex};
+        bool found = false;
+        for (auto& event : m_events) {
+            if (event.event.ident != ident || static_cast<s16>(event.event.filter) != filter) {
+                continue;
+            }
+            found = true;
+            if (filter == OrbisKernelEvent::Filter::VideoOut) {
+                event.TriggerDisplay(trigger_data);
+                data = static_cast<int64_t>(event.event.data);
+            } else if (filter == OrbisKernelEvent::Filter::User) {
+                event.TriggerUser(trigger_data);
+                data = static_cast<int64_t>(reinterpret_cast<u64>(trigger_data));
+            } else if (filter == OrbisKernelEvent::Filter::Timer ||
+                       filter == OrbisKernelEvent::Filter::HrTimer) {
+                event.TriggerTimer();
+                data = static_cast<int64_t>(event.event.data);
+            } else {
+                event.Trigger(trigger_data);
+                data = static_cast<int64_t>(event.event.data);
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return g_host.equeue_trigger_event(static_cast<int32_t>(m_handle), ident, filter, data) != 0;
 }
 
 EqueueInternal* GetEqueue(OrbisKernelEqueue eq) {
+    if (!g_host.equeue_exists || !g_host.equeue_exists(static_cast<int32_t>(eq))) {
+        return nullptr;
+    }
     static std::mutex mutex;
     static std::unordered_map<OrbisKernelEqueue, std::unique_ptr<EqueueInternal>> queues;
     std::scoped_lock lock{mutex};
@@ -222,4 +264,8 @@ extern "C" void* shadgpu_resolve(const char* nid) {
     const auto& table = SymbolTable();
     const auto it = table.find(nid);
     return it == table.end() ? nullptr : it->second;
+}
+
+extern "C" int shadgpu_handle_fault(void* ucontext, void* fault_addr) {
+    return Core::Signals::Instance()->DispatchAccessViolation(ucontext, fault_addr) ? 1 : 0;
 }

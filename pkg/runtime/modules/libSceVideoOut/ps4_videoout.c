@@ -1,3 +1,4 @@
+#include "ps4_shadgpu.h"
 #include "ps4_videoout.h"
 #include "ps4_metal_screen.h"
 #include "ps4_vblank_clock.h"
@@ -610,6 +611,7 @@ int32_t sceVideoOutGetFlipStatus(int32_t handle, OrbisVideoOutFlipStatus *status
 
 // Shims for guest execution
 void shim_sceVideoOutOpen(GuestContext *ctx) {
+    SHADGPU_FORWARD("Up36PTk687E");
     int32_t userId = (int32_t)ctx->rdi;
     int32_t busType = (int32_t)ctx->rsi;
     int32_t index = (int32_t)ctx->rdx;
@@ -622,12 +624,14 @@ void shim_sceVideoOutOpen(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutClose(GuestContext *ctx) {
+    SHADGPU_FORWARD("uquVH4-Du78");
     int32_t handle = (int32_t)ctx->rdi;
     ctx->rax = (uint64_t)(int64_t)sceVideoOutClose(handle);
     SHIM_RETURN();
 }
 
 void shim_sceVideoOutSetBufferAttribute(GuestContext *ctx) {
+    SHADGPU_FORWARD("i6-sR91Wt-4");
     uint64_t attrGuest = ctx->rdi;
     uint32_t pixelFormat = (uint32_t)ctx->rsi;
     uint32_t tilingMode = (uint32_t)ctx->rdx;
@@ -645,6 +649,7 @@ void shim_sceVideoOutSetBufferAttribute(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutRegisterBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("w3BY+tAEiQY");
     int32_t handle = (int32_t)ctx->rdi;
     int32_t startIndex = (int32_t)ctx->rsi;
     uint64_t bufferArrayGuest = ctx->rdx;
@@ -660,6 +665,7 @@ void shim_sceVideoOutRegisterBuffers(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutSetFlipRate(GuestContext *ctx) {
+    SHADGPU_FORWARD("CBiu4mCE1DA");
     int32_t handle = (int32_t)ctx->rdi;
     int32_t fliprate = (int32_t)ctx->rsi;
     ctx->rax = (uint64_t)(int64_t)sceVideoOutSetFlipRate(handle, fliprate);
@@ -667,6 +673,7 @@ void shim_sceVideoOutSetFlipRate(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutAddFlipEvent(GuestContext *ctx) {
+    SHADGPU_FORWARD("HXzjK9yI30k");
     OrbisKernelEqueue eq = (OrbisKernelEqueue)ctx->rdi;
     int32_t handle = (int32_t)ctx->rsi;
     // udata is returned to the guest verbatim, so keep the guest value.
@@ -678,6 +685,7 @@ void shim_sceVideoOutAddFlipEvent(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutSubmitFlip(GuestContext *ctx) {
+    SHADGPU_FORWARD("U46NwOiJpys");
     int32_t handle = (int32_t)ctx->rdi;
     int32_t bufferIndex = (int32_t)ctx->rsi;
     uint32_t flipMode = (uint32_t)ctx->rdx;
@@ -689,6 +697,7 @@ void shim_sceVideoOutSubmitFlip(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutGetFlipStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("SbU3dwp80lQ");
     int32_t handle = (int32_t)ctx->rdi;
     uint64_t statusGuest = ctx->rsi;
     OrbisVideoOutFlipStatus *status = statusGuest ? (OrbisVideoOutFlipStatus *)(ctx->mem_base + statusGuest) : NULL;
@@ -751,6 +760,7 @@ int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t setIndex) {
 }
 
 void shim_sceVideoOutGetResolutionStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("8XGijEoThE0");
     int32_t handle = (int32_t)ctx->rdi;
     uint64_t statusGuest = ctx->rsi;
     OrbisVideoOutResolutionStatus *status = statusGuest ? (OrbisVideoOutResolutionStatus *)(ctx->mem_base + statusGuest) : NULL;
@@ -761,6 +771,7 @@ void shim_sceVideoOutGetResolutionStatus(GuestContext *ctx) {
 
 // int sceVideoOutGetBufferLabelAddress(int handle, uintptr_t *label_addr)
 void shim_sceVideoOutGetBufferLabelAddress(GuestContext *ctx) {
+    SHADGPU_FORWARD("OcQybQejHEY");
     uint64_t addr = 0;
     const int32_t rc = sceVideoOutGetBufferLabelAddress(ctx, (int32_t)ctx->rdi, ctx->rsi ? &addr : NULL);
     if (rc >= 0) *(uint64_t *)(ctx->mem_base + ctx->rsi) = addr;
@@ -769,12 +780,14 @@ void shim_sceVideoOutGetBufferLabelAddress(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutIsFlipPending(GuestContext *ctx) {
+    SHADGPU_FORWARD("zgXifHT9ErY");
     int32_t handle = (int32_t)ctx->rdi;
     ctx->rax = (uint64_t)(int64_t)sceVideoOutIsFlipPending(handle);
     SHIM_RETURN();
 }
 
 void shim_sceVideoOutUnregisterBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("N5KDtkIjjJ4");
     int32_t handle = (int32_t)ctx->rdi;
     int32_t setIndex = (int32_t)ctx->rsi;
     ctx->rax = (uint64_t)(int64_t)sceVideoOutUnregisterBuffers(handle, setIndex);
@@ -991,6 +1004,7 @@ int32_t sceVideoOutGetEventId(const OrbisKernelEvent *ev) {
 }
 
 void shim_sceVideoOutAddVblankEvent(GuestContext *ctx) {
+    SHADGPU_FORWARD("Ek+VR4lcJQI");
     OrbisKernelEqueue eq = (OrbisKernelEqueue)ctx->rdi;
     int32_t handle = (int32_t)ctx->rsi;
     // udata is returned to the guest verbatim, so keep the guest value.
@@ -1001,6 +1015,7 @@ void shim_sceVideoOutAddVblankEvent(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutDeleteVblankEvent(GuestContext *ctx) {
+    SHADGPU_FORWARD("oNOQn3knW6s");
     OrbisKernelEqueue eq = (OrbisKernelEqueue)ctx->rdi;
     int32_t handle = (int32_t)ctx->rsi;
     int32_t rc = sceVideoOutDeleteVblankEvent(eq, handle);
@@ -1009,6 +1024,7 @@ void shim_sceVideoOutDeleteVblankEvent(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutWaitVblank(GuestContext *ctx) {
+    SHADGPU_FORWARD("j6RaAUlaLv0");
     int32_t handle = (int32_t)ctx->rdi;
     int32_t rc = sceVideoOutWaitVblank(handle);
     ctx->rax = (uint64_t)(int64_t)rc;
@@ -1016,6 +1032,7 @@ void shim_sceVideoOutWaitVblank(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutGetVblankStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("d1AjT2uZJn0");
     int32_t handle = (int32_t)ctx->rdi;
     uint64_t statusGuest = ctx->rsi;
     SceVideoOutVblankStatus *status = statusGuest ? (SceVideoOutVblankStatus *)(ctx->mem_base + statusGuest) : NULL;
@@ -1025,6 +1042,7 @@ void shim_sceVideoOutGetVblankStatus(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutGetDeviceCapabilityInfo(GuestContext *ctx) {
+    SHADGPU_FORWARD("kGVLc3htQE8");
     int32_t handle = (int32_t)ctx->rdi;
     uint64_t infoGuest = ctx->rsi;
     SceVideoOutDeviceCapabilityInfo *info = infoGuest ? (SceVideoOutDeviceCapabilityInfo *)(ctx->mem_base + infoGuest) : NULL;
@@ -1038,6 +1056,7 @@ void shim_sceVideoOutGetDeviceCapabilityInfo_(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutGetEventCount(GuestContext *ctx) {
+    SHADGPU_FORWARD("Mt4QHHkxkOc");
     uint64_t evGuest = ctx->rdi;
     const OrbisKernelEvent *ev = evGuest ? (const OrbisKernelEvent *)(ctx->mem_base + evGuest) : NULL;
     int32_t rc = sceVideoOutGetEventCount(ev);
@@ -1046,6 +1065,7 @@ void shim_sceVideoOutGetEventCount(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutGetEventId(GuestContext *ctx) {
+    SHADGPU_FORWARD("U2JJtSqNKZI");
     uint64_t evGuest = ctx->rdi;
     const OrbisKernelEvent *ev = evGuest ? (const OrbisKernelEvent *)(ctx->mem_base + evGuest) : NULL;
     int32_t rc = sceVideoOutGetEventId(ev);
@@ -1054,6 +1074,7 @@ void shim_sceVideoOutGetEventId(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutModeSetAny_(GuestContext *ctx) {
+    SHADGPU_FORWARD("pjkDsgxli6c");
     uint64_t modeGuest = ctx->rdi;
     uint32_t size = (uint32_t)ctx->rsi;
     void *mode = modeGuest ? (void *)(ctx->mem_base + modeGuest) : NULL;
@@ -1063,6 +1084,7 @@ void shim_sceVideoOutModeSetAny_(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutConfigureOutputMode_(GuestContext *ctx) {
+    SHADGPU_FORWARD("N1bEoJ4SRw4");
     int32_t handle = (int32_t)ctx->rdi;
     uint32_t reserved = (uint32_t)ctx->rsi;
     uint64_t modeGuest = ctx->rdx;
@@ -1088,6 +1110,7 @@ void shim_sceVideoOutConfigureOptionsInitialize_(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutDeleteFlipEvent(GuestContext *ctx) {
+    SHADGPU_FORWARD("-Ozn0F1AFRg");
     OrbisKernelEqueue eq = (OrbisKernelEqueue)ctx->rdi;
     int32_t handle = (int32_t)ctx->rsi;
     int32_t rc = sceVideoOutDeleteFlipEvent(eq, handle);
@@ -1096,6 +1119,7 @@ void shim_sceVideoOutDeleteFlipEvent(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutGetEventData(GuestContext *ctx) {
+    SHADGPU_FORWARD("rWUTcKdkUzQ");
     uint64_t evGuest = ctx->rdi;
     uint64_t dataGuest = ctx->rsi;
     const OrbisKernelEvent *ev = evGuest ? (const OrbisKernelEvent *)(ctx->mem_base + evGuest) : NULL;
@@ -1216,6 +1240,7 @@ int32_t sceVideoOutCursorSetImageAddress(int32_t handle, uint64_t addr) {
 }
 
 void shim_sceVideoOutSetWindowModeMargins(GuestContext *ctx) {
+    SHADGPU_FORWARD("MTxxrOCeSig");
     ctx->rax = (uint64_t)sceVideoOutSetWindowModeMargins((int32_t)ctx->rdi, (int32_t)ctx->rsi, (int32_t)ctx->rdx);
     SHIM_RETURN();
 }
@@ -1246,6 +1271,7 @@ void shim_sceVideoOutCursorSetImageAddress(GuestContext *ctx) {
 }
 
 void shim_sceVideoOutSubmitChangeBufferAttribute(GuestContext *ctx) {
+    SHADGPU_FORWARD("IOdgHlCGU-k");
     uint64_t attrGuest = ctx->rdx;
     const OrbisVideoOutBufferAttribute *attr =
         attrGuest ? (const OrbisVideoOutBufferAttribute *)(ctx->mem_base + attrGuest) : NULL;

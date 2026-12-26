@@ -865,7 +865,7 @@ int sceKernelMemoryPoolDecommit(GuestContext *ctx, void *addr, size_t len, int f
     uint64_t vaddr = (uint64_t)addr;
     if (proc->mem_base && vaddr + len <= proc->mem_size) {
 #if defined(__APPLE__) || defined(__linux__)
-        madvise(proc->mem_base + vaddr, len, MADV_DONTNEED);
+        recomp_guest_decommit(proc, vaddr, len);
 #endif
     }
     return recomp_vm_pool_set_committed(ctx, vaddr, len, false) == 0 ? 0 : (int)0x8002000c; // ENOMEM

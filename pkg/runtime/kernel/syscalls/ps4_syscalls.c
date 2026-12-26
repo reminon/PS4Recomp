@@ -330,7 +330,10 @@ void shim_madvise(GuestContext *ctx) {
     if (behav == 5)
       host_behav = MADV_FREE;
 #endif
-    madvise(ctx->mem_base + addr, len, host_behav);
+    if (host_behav == MADV_DONTNEED)
+      recomp_guest_decommit(ctx, addr, len);
+    else
+      madvise(ctx->mem_base + addr, len, host_behav);
 #endif
   }
   ctx->rax = 0;

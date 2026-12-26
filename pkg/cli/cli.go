@@ -826,6 +826,13 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 	// goes to Vulkan, and its library is the cross-build of scripts/build-android-gcn.sh.
 	if !tgt.IsMachO() {
 		if _, gcnLib := findGcnRecompilerLib(gcnLibraryName(tgt)); gcnLib != "" {
+			// shadgpu (scripts/build-android-shadgpu.sh) uses the translator, so it comes first.
+			// A build without it keeps the built-in renderer.
+			shadLib := filepath.Join(filepath.Dir(filepath.Dir(gcnLib)), "shadgpu", "libshadgpu_android_arm64.a")
+			if _, err := os.Stat(shadLib); err == nil {
+				ldflags = append(ldflags, shadLib)
+				staticLibs = append(staticLibs, shadLib)
+			}
 			ldflags = append(ldflags, gcnLib)
 			staticLibs = append(staticLibs, gcnLib)
 		}

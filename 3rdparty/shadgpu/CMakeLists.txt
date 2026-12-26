@@ -72,7 +72,7 @@ add_subdirectory(${D}/abseil-cpp ${CMAKE_CURRENT_BINARY_DIR}/abseil EXCLUDE_FROM
 target_link_libraries(shadgpu PUBLIC absl::flat_hash_map absl::flat_hash_set absl::btree)
 target_sources(shadgpu PRIVATE ${D}/miniz/miniz.c ${D}/miniz/miniz_zip.c ${D}/miniz/miniz_tdef.c
     ${D}/miniz/miniz_tinfl.c ${D}/xxHash/xxhash.c)
-target_include_directories(shadgpu PUBLIC . shim src ${SHADER_INCLUDE}
+target_include_directories(shadgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../pkg/runtime/modules/libSceGnmDriver shim src ${SHADER_INCLUDE}
     ${GCN_DIR}/src ${GCN_DIR}/include ${GCN_DIR}/externals/sirit/include
     ${GCN_DIR}/externals/sirit/externals/SPIRV-Headers/include
     ${GCN_DIR}/externals/boost ${GCN_DIR}/externals/magic_enum/include

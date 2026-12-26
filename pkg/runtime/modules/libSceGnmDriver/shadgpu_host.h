@@ -10,8 +10,14 @@ typedef struct ShadgpuHost {
     void (*protect)(uint64_t addr, uint64_t size, int perms);
     // Fill [begin,end) pairs of mapped guest ranges. Returns the number of pairs.
     int (*usable_regions)(uint64_t* pairs, int max_pairs);
-    // Signal a guest event queue event. Returns non-zero when the event existed.
-    int (*trigger_event)(int64_t equeue, uint64_t ident, int16_t filter, void* data);
+    // Guest event queues: whether the handle names a live queue; add or update an event; remove
+    // one; trigger one with its new event data (for a user event its new udata). The last two
+    // return non-zero when the event existed.
+    int (*equeue_exists)(int32_t equeue);
+    int (*equeue_add_event)(int32_t equeue, uint64_t ident, int16_t filter, uint16_t flags,
+                            uint32_t fflags, int64_t data, uint64_t udata);
+    int (*equeue_remove_event)(int32_t equeue, uint64_t ident, int16_t filter);
+    int (*equeue_trigger_event)(int32_t equeue, uint64_t ident, int16_t filter, int64_t data);
     // Directory used for shader and pipeline caches (null-terminated, writable).
     const char* cache_dir;
 } ShadgpuHost;
@@ -21,6 +27,9 @@ void shadgpu_set_host(const ShadgpuHost* host);
 void shadgpu_set_window(void* native_window, int width, int height);
 // Registers the sceGnmDriver and sceVideoOut functions. Call once after the host is set.
 void shadgpu_init(void);
+// Offers a fault on a tracked guest page to the video core. fault_addr is the guest address,
+// ucontext the signal context (used to tell reads from writes). Returns non-zero when handled.
+int shadgpu_handle_fault(void* ucontext, void* fault_addr);
 // Resolve a registered function by NID (as in PS4 symbol names). Returns null when unknown.
 void* shadgpu_resolve(const char* nid);
 

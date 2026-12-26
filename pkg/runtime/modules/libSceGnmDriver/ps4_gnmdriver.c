@@ -5,6 +5,7 @@
  * ring buffer allocation, and GNM runtime driver routines.
  */
 
+#include "ps4_shadgpu.h"
 #include "ps4_gnmdriver.h"
 #include "ps4_videoout.h"
 #include "ps4_gnm_metal.h"
@@ -1411,6 +1412,7 @@ int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx, uint64_t wo
 
 // Shims
 void shim_sceGnmGetTheTessellationFactorRingBufferBaseAddress(GuestContext *ctx) {
+    SHADGPU_FORWARD("ln33zjBrfjk");
     if (g_tessellation_ring_addr == 0 && ctx) {
         ps4_gnmdriver_init(ctx);
     }
@@ -1419,155 +1421,183 @@ void shim_sceGnmGetTheTessellationFactorRingBufferBaseAddress(GuestContext *ctx)
 }
 
 void shim_sceGnmGetOffChipTessellationBufferSize(GuestContext *ctx) {
+    SHADGPU_FORWARD("FFVZcCu3zWU");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetOffChipTessellationBufferSize();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetGpuCoreClockFrequency(GuestContext *ctx) {
+    SHADGPU_FORWARD("Fwvh++m9IQI");
     ctx->rax = (uint64_t)sceGnmGetGpuCoreClockFrequency();
     SHIM_RETURN();
 }
 
 void shim_sceGnmAreSubmitsAllowed(GuestContext *ctx) {
+    SHADGPU_FORWARD("b08AgtPlHPg");
     ctx->rax = (uint64_t)(int64_t)sceGnmAreSubmitsAllowed();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetNumTcaUnits(GuestContext *ctx) {
+    SHADGPU_FORWARD("KnldROUkWJY");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetNumTcaUnits();
     SHIM_RETURN();
 }
 
 void shim_sceGnmLogicalTcaUnitToPhysical(GuestContext *ctx) {
+    SHADGPU_FORWARD("Kl0Z3LH07QI");
     ctx->rax = (uint64_t)(int64_t)sceGnmLogicalTcaUnitToPhysical((uint32_t)ctx->rdi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmLogicalCuIndexToPhysicalCuIndex(GuestContext *ctx) {
+    SHADGPU_FORWARD("26PM5Mzl8zc");
     ctx->rax = (uint64_t)(int64_t)sceGnmLogicalCuIndexToPhysicalCuIndex((uint32_t)ctx->rdi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmLogicalCuMaskToPhysicalCuMask(GuestContext *ctx) {
+    SHADGPU_FORWARD("RU74kek-N0c");
     ctx->rax = (uint64_t)(int64_t)sceGnmLogicalCuMaskToPhysicalCuMask((int64_t)ctx->rdi, (int32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmFlushGarlic(GuestContext *ctx) {
+    SHADGPU_FORWARD("iBt3Oe00Kvc");
     (void)ctx;
     sceGnmFlushGarlic();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetShaderStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("k7iGTvDQPLQ");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetShaderStatus();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetProtectionFaultTimeStamp(GuestContext *ctx) {
+    SHADGPU_FORWARD("fzJdEihTFV4");
     ctx->rax = (uint64_t)sceGnmGetProtectionFaultTimeStamp();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetEqTimeStamp(GuestContext *ctx) {
+    SHADGPU_FORWARD("H7-fgvEutM0");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetEqTimeStamp();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetGpuBlockStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("oL4hGI1PMpw");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetGpuBlockStatus();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetGpuInfoStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("tZCSL5ulnB4");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetGpuInfoStatus();
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetPhysicalCounterFromVirtualized(GuestContext *ctx) {
+    SHADGPU_FORWARD("dewXw5roLs0");
     ctx->rax = (uint64_t)(int64_t)sceGnmGetPhysicalCounterFromVirtualized();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawInitDefaultHardwareState(GuestContext *ctx) {
+    SHADGPU_FORWARD("Idffwf3yh8s");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDrawInitDefaultHardwareState(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawInitDefaultHardwareState175(GuestContext *ctx) {
+    SHADGPU_FORWARD("QhnyReteJ1M");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDrawInitDefaultHardwareState175(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawInitDefaultHardwareState200(GuestContext *ctx) {
+    SHADGPU_FORWARD("0H2vBYbTLHI");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDrawInitDefaultHardwareState200(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawInitDefaultHardwareState350(GuestContext *ctx) {
+    SHADGPU_FORWARD("yb2cRhagD1I");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDrawInitDefaultHardwareState350(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawInitToDefaultContextState(GuestContext *ctx) {
+    SHADGPU_FORWARD("8lH54sfjfmU");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDrawInitToDefaultContextState(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawInitToDefaultContextState400(GuestContext *ctx) {
+    SHADGPU_FORWARD("im2ZuItabu4");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDrawInitToDefaultContextState400(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDispatchInitDefaultHardwareState(GuestContext *ctx) {
+    SHADGPU_FORWARD("nF6bFRUBRAU");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)sceGnmDispatchInitDefaultHardwareState(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmResetVgtControl(GuestContext *ctx) {
+    SHADGPU_FORWARD("MYRtYhojKdA");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmResetVgtControl(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetVgtControl(GuestContext *ctx) {
+    SHADGPU_FORWARD("cFCp0NX8wf0");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetVgtControl(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetGsRingSizes(GuestContext *ctx) {
+    SHADGPU_FORWARD("jtkqXpAOY6w");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetGsRingSizes(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetWaveLimitMultipliers(GuestContext *ctx) {
+    SHADGPU_FORWARD("XiyzNZ9J4nQ");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetWaveLimitMultipliers(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmInsertDingDongMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("NfvOrNzy6sk");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertDingDongMarker(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmInsertPopMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("7qZVNgEu+SY");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertPopMarker(cmdbuf, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmInsertPushMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("W1Etj-jlW7Y");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const char *marker = (const char *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertPushMarker(cmdbuf, (uint32_t)ctx->rsi, marker);
@@ -1575,6 +1605,7 @@ void shim_sceGnmInsertPushMarker(GuestContext *ctx) {
 }
 
 void shim_sceGnmInsertPushColorMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("aPIZJTXC+cU");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const char *marker = (const char *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertPushColorMarker(cmdbuf, (uint32_t)ctx->rsi, marker, (uint32_t)ctx->rcx);
@@ -1582,6 +1613,7 @@ void shim_sceGnmInsertPushColorMarker(GuestContext *ctx) {
 }
 
 void shim_sceGnmInsertSetMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("jiItzS6+22g");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const char *marker = (const char *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertSetMarker(cmdbuf, (uint32_t)ctx->rsi, marker);
@@ -1589,22 +1621,26 @@ void shim_sceGnmInsertSetMarker(GuestContext *ctx) {
 }
 
 void shim_sceGnmRegisterOwnerForSystem(GuestContext *ctx) {
+    SHADGPU_FORWARD("j6mSQs3UgaY");
     // Retail firmware error
     ctx->rax = (uint64_t)0x80010001;
     SHIM_RETURN();
 }
 
 void shim_sceGnmInsertSetColorMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("aj3L-iaFmyk");
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertSetColorMarker();
     SHIM_RETURN();
 }
 
 void shim_sceGnmInsertThreadTraceMarker(GuestContext *ctx) {
+    SHADGPU_FORWARD("URDgJcXhQOs");
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertThreadTraceMarker();
     SHIM_RETURN();
 }
 
 void shim_sceGnmInsertWaitFlipDone(GuestContext *ctx) {
+    SHADGPU_FORWARD("1qXLHIpROPE");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmInsertWaitFlipDone(ctx, cmdbuf, (uint32_t)ctx->rsi, (int32_t)ctx->rdx,
                                                            (uint32_t)ctx->rcx);
@@ -1612,6 +1648,7 @@ void shim_sceGnmInsertWaitFlipDone(GuestContext *ctx) {
 }
 
 void shim_sceGnmRegisterOwner(GuestContext *ctx) {
+    SHADGPU_FORWARD("ZFqKFl23aMc");
     void *handle = recomp_guest_to_host(ctx, ctx->rdi);
     const char *name = (const char *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmRegisterOwner(handle, name);
@@ -1619,6 +1656,7 @@ void shim_sceGnmRegisterOwner(GuestContext *ctx) {
 }
 
 void shim_sceGnmRegisterResource(GuestContext *ctx) {
+    SHADGPU_FORWARD("nvEwfYAImTs");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     void *owner_handle = recomp_guest_to_host(ctx, ctx->rsi);
     const void *addr = recomp_guest_to_host(ctx, ctx->rdx);
@@ -1634,30 +1672,35 @@ void shim_sceGnmRegisterResource(GuestContext *ctx) {
 }
 
 void shim_sceGnmUnregisterResource(GuestContext *ctx) {
+    SHADGPU_FORWARD("k8EXkhIP+lM");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmUnregisterResource(res_handle);
     SHIM_RETURN();
 }
 
 void shim_sceGnmUnregisterOwnerAndResources(GuestContext *ctx) {
+    SHADGPU_FORWARD("fhKwCVVj9nk");
     void *owner_handle = recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmUnregisterOwnerAndResources(owner_handle);
     SHIM_RETURN();
 }
 
 void shim_sceGnmUnregisterAllResourcesForOwner(GuestContext *ctx) {
+    SHADGPU_FORWARD("yhFCnaz5daw");
     void *owner_handle = recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmUnregisterAllResourcesForOwner(owner_handle);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetResourceUserData(GuestContext *ctx) {
+    SHADGPU_FORWARD("K3BKBBYKUSE");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetResourceUserData(res_handle, ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetResourceUserData(GuestContext *ctx) {
+    SHADGPU_FORWARD("UoBuWAhKk7U");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     uint64_t *user_data = (uint64_t *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmGetResourceUserData(res_handle, user_data);
@@ -1665,6 +1708,7 @@ void shim_sceGnmGetResourceUserData(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetResourceBaseAddressAndSizeInBytes(GuestContext *ctx) {
+    SHADGPU_FORWARD("4PKnYXOhcx4");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     uint64_t *base_addr = (uint64_t *)recomp_guest_to_host(ctx, ctx->rsi);
     uint64_t *size = (uint64_t *)recomp_guest_to_host(ctx, ctx->rdx);
@@ -1673,6 +1717,7 @@ void shim_sceGnmGetResourceBaseAddressAndSizeInBytes(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetResourceName(GuestContext *ctx) {
+    SHADGPU_FORWARD("O0S96YnD04U");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     char *name = (char *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmGetResourceName(res_handle, name, (size_t)ctx->rdx);
@@ -1680,6 +1725,7 @@ void shim_sceGnmGetResourceName(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetResourceType(GuestContext *ctx) {
+    SHADGPU_FORWARD("bdqdvIkLPIU");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     int *res_type = (int *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmGetResourceType(res_handle, res_type);
@@ -1687,6 +1733,7 @@ void shim_sceGnmGetResourceType(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetOwnerName(GuestContext *ctx) {
+    SHADGPU_FORWARD("QJjPjlmPAL0");
     void *owner_handle = recomp_guest_to_host(ctx, ctx->rdi);
     char *name = (char *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmGetOwnerName(owner_handle, name, (size_t)ctx->rdx);
@@ -1694,6 +1741,7 @@ void shim_sceGnmGetOwnerName(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetResourceShaderGuid(GuestContext *ctx) {
+    SHADGPU_FORWARD("UBv7FkVfzcQ");
     void *res_handle = recomp_guest_to_host(ctx, ctx->rdi);
     uint64_t *guid = (uint64_t *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmGetResourceShaderGuid(res_handle, guid);
@@ -1701,62 +1749,73 @@ void shim_sceGnmGetResourceShaderGuid(GuestContext *ctx) {
 }
 
 void shim_sceGnmFindResourcesPublic(GuestContext *ctx) {
+    SHADGPU_FORWARD("4Mv9OXypBG8");
     ctx->rax = (uint64_t)(int64_t)sceGnmFindResourcesPublic();
     SHIM_RETURN();
 }
 
 void shim_sceGnmQueryResourceRegistrationUserMemoryRequirements(GuestContext *ctx) {
+    SHADGPU_FORWARD("6IMbpR7nTzA");
     size_t *required_size = (size_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmQueryResourceRegistrationUserMemoryRequirements(required_size);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetResourceRegistrationUserMemory(GuestContext *ctx) {
+    SHADGPU_FORWARD("q-qhDxP67Hg");
     void *addr = recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetResourceRegistrationUserMemory(addr, (size_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmRegisterGdsResource(GuestContext *ctx) {
+    SHADGPU_FORWARD("9Mv61HaMhfA");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmRegisterGdsResource();
     SHIM_RETURN();
 }
 
 void shim_sceGnmBeginWorkload(GuestContext *ctx) {
+    SHADGPU_FORWARD("ihxrbsoSKWc");
     uint64_t *workload = (uint64_t *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmBeginWorkload((uint32_t)ctx->rdi, workload);
     SHIM_RETURN();
 }
 
 void shim_sceGnmEndWorkload(GuestContext *ctx) {
+    SHADGPU_FORWARD("Fa3x75OOLRA");
     ctx->rax = (uint64_t)(int64_t)sceGnmEndWorkload(ctx->rdi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmCreateWorkloadStream(GuestContext *ctx) {
+    SHADGPU_FORWARD("5udAm+6boVg");
     uint32_t *workload_stream = (uint32_t *)recomp_guest_to_host(ctx, ctx->rsi);
     ctx->rax = (uint64_t)(int64_t)sceGnmCreateWorkloadStream(ctx->rdi, workload_stream);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDestroyWorkloadStream(GuestContext *ctx) {
+    SHADGPU_FORWARD("UtObDRQiGbs");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDestroyWorkloadStream();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDingDong(GuestContext *ctx) {
+    SHADGPU_FORWARD("bX5IbRvECXk");
     ps4_gnm_dingdong(ctx, (uint32_t)ctx->rdi, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDingDongForWorkload(GuestContext *ctx) {
+    SHADGPU_FORWARD("byXlqupd8cE");
     ps4_gnm_dingdong(ctx, (uint32_t)ctx->rdi, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmMapComputeQueue(GuestContext *ctx) {
+    SHADGPU_FORWARD("29oKvKXzEZo");
     gnm_remember_ctx(ctx);
     uint32_t *read_ptr = (uint32_t *)recomp_guest_to_host(ctx, ctx->r8);
     ctx->rax = (uint64_t)(int64_t)sceGnmMapComputeQueue((uint32_t)ctx->rdi, (uint32_t)ctx->rsi, ctx->rdx, (uint32_t)ctx->rcx, read_ptr);
@@ -1764,6 +1823,7 @@ void shim_sceGnmMapComputeQueue(GuestContext *ctx) {
 }
 
 void shim_sceGnmMapComputeQueueWithPriority(GuestContext *ctx) {
+    SHADGPU_FORWARD("A+uGq+3KFtQ");
     gnm_remember_ctx(ctx);
     uint32_t *read_ptr = (uint32_t *)recomp_guest_to_host(ctx, ctx->r8);
     ctx->rax = (uint64_t)(int64_t)sceGnmMapComputeQueueWithPriority((uint32_t)ctx->rdi, (uint32_t)ctx->rsi, ctx->rdx, (uint32_t)ctx->rcx, read_ptr, (uint32_t)ctx->r9);
@@ -1771,17 +1831,20 @@ void shim_sceGnmMapComputeQueueWithPriority(GuestContext *ctx) {
 }
 
 void shim_sceGnmUnmapComputeQueue(GuestContext *ctx) {
+    SHADGPU_FORWARD("ArSg-TGinhk");
     ctx->rax = (uint64_t)(int64_t)sceGnmUnmapComputeQueue((uint32_t)ctx->rdi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmComputeWaitSemaphore(GuestContext *ctx) {
+    SHADGPU_FORWARD("EJapNl2+pgU");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmComputeWaitSemaphore();
     SHIM_RETURN();
 }
 
 void shim_sceGnmComputeWaitOnAddress(GuestContext *ctx) {
+    SHADGPU_FORWARD("ffrNQOshows");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     uint32_t cmp_func = (uint32_t)ctx->r8;
     uint32_t ref = (uint32_t)ctx->r9;
@@ -1790,12 +1853,14 @@ void shim_sceGnmComputeWaitOnAddress(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetLastWaitedAddress(GuestContext *ctx) {
+    SHADGPU_FORWARD("iFirFzgYsvw");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmGetLastWaitedAddress();
     SHIM_RETURN();
 }
 
 void shim_sceGnmAddEqEvent(GuestContext *ctx) {
+    SHADGPU_FORWARD("b0xyllnVY-I");
     // udata is returned verbatim to the guest in the event: keep it a guest value.
     void *udata = (void *)(uintptr_t)ctx->rdx;
     ctx->rax = (uint64_t)(int64_t)sceGnmAddEqEvent(ctx->rdi, ctx->rsi, udata);
@@ -1803,165 +1868,193 @@ void shim_sceGnmAddEqEvent(GuestContext *ctx) {
 }
 
 void shim_sceGnmDeleteEqEvent(GuestContext *ctx) {
+    SHADGPU_FORWARD("PVT+fuoS9gU");
     ctx->rax = (uint64_t)(int64_t)sceGnmDeleteEqEvent(ctx->rdi, ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmGetEqEventType(GuestContext *ctx) {
+    SHADGPU_FORWARD("UoYY0DWMC0U");
     const void *ev = recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmGetEqEventType(ev);
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateGetVersion(GuestContext *ctx) {
+    SHADGPU_FORWARD("HzMN7ANqYEc");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateGetVersion();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateOnSubmitEnabled(GuestContext *ctx) {
+    SHADGPU_FORWARD("rTIV11nMQuM");
     (void)ctx;
     ctx->rax = (uint64_t)(sceGnmValidateOnSubmitEnabled() ? 1 : 0);
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateGetDiagnosticInfo(GuestContext *ctx) {
+    SHADGPU_FORWARD("RX7XCNSaL6I");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateGetDiagnosticInfo();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateGetDiagnostics(GuestContext *ctx) {
+    SHADGPU_FORWARD("5SHGNwLXBV4");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateGetDiagnostics();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateResetState(GuestContext *ctx) {
+    SHADGPU_FORWARD("MBMa6EFu4Ko");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateResetState();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateDisableDiagnostics(GuestContext *ctx) {
+    SHADGPU_FORWARD("SXw4dZEkgpA");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateDisableDiagnostics();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateDisableDiagnostics2(GuestContext *ctx) {
+    SHADGPU_FORWARD("BgM3t3LvcNk");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateDisableDiagnostics2();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateDrawCommandBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("hsZPf1lON7E");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateDrawCommandBuffers();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateDispatchCommandBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("qGP74T5OWJc");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidateDispatchCommandBuffers();
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidateCommandBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("iCO804ZgzdA");
     (void)ctx;
     ctx->rax = 0x80D11001ULL;
     SHIM_RETURN();
 }
 
 void shim_sceGnmValidationRegisterMemoryCheckCallback(GuestContext *ctx) {
+    SHADGPU_FORWARD("Q7t4VEYLafI");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmValidationRegisterMemoryCheckCallback();
     SHIM_RETURN();
 }
 
 void shim_sceRazorIsLoaded(GuestContext *ctx) {
+    SHADGPU_FORWARD("f33OrruQYbM");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceRazorIsLoaded();
     SHIM_RETURN();
 }
 
 void shim_sceRazorCaptureImmediate(GuestContext *ctx) {
+    SHADGPU_FORWARD("u9YKpRRHe-M");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceRazorCaptureImmediate();
     SHIM_RETURN();
 }
 
 void shim_sceRazorCaptureSinceLastFlip(GuestContext *ctx) {
+    SHADGPU_FORWARD("4UFagYlfuAM");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceRazorCaptureSinceLastFlip();
     SHIM_RETURN();
 }
 
 void shim_sceRazorCaptureCommandBuffersOnlyImmediate(GuestContext *ctx) {
+    SHADGPU_FORWARD("xeTLfxVIQO4");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceRazorCaptureCommandBuffersOnlyImmediate();
     SHIM_RETURN();
 }
 
 void shim_sceRazorCaptureCommandBuffersOnlySinceLastFlip(GuestContext *ctx) {
+    SHADGPU_FORWARD("9thMn+uB1is");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceRazorCaptureCommandBuffersOnlySinceLastFlip();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDriverTraceInProgress(GuestContext *ctx) {
+    SHADGPU_FORWARD("R6z1xM3pW-w");
     (void)ctx;
     ctx->rax = (uint64_t)(sceGnmDriverTraceInProgress() ? 1 : 0);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDriverCaptureInProgress(GuestContext *ctx) {
+    SHADGPU_FORWARD("TLV4mswiZ4A");
     (void)ctx;
     ctx->rax = (uint64_t)(sceGnmDriverCaptureInProgress() ? 1 : 0);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDriverTriggerCapture(GuestContext *ctx) {
+    SHADGPU_FORWARD("d88anrgNoKY");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDriverTriggerCapture();
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetSpiEnableSqCounters(GuestContext *ctx) {
+    SHADGPU_FORWARD("0O3xxFaiObw");
     ctx->rax = (uint64_t)(int64_t)sceGnmSetSpiEnableSqCounters((uint32_t)ctx->rdi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetSpiEnableSqCountersForUnitInstance(GuestContext *ctx) {
+    SHADGPU_FORWARD("lN7Gk-p9u78");
     ctx->rax = (uint64_t)(int64_t)sceGnmSetSpiEnableSqCountersForUnitInstance((uint32_t)ctx->rdi, (uint32_t)ctx->rsi);
     SHIM_RETURN();
 }
 
 void shim_sceGnmIsUserPaEnabled(GuestContext *ctx) {
+    SHADGPU_FORWARD("jg33rEKLfVs");
     (void)ctx;
     ctx->rax = (uint64_t)(sceGnmIsUserPaEnabled() ? 1 : 0);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDebugHardwareStatus(GuestContext *ctx) {
+    SHADGPU_FORWARD("qpGITzPE+Zc");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDebugHardwareStatus();
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetupMipStatsReport(GuestContext *ctx) {
+    SHADGPU_FORWARD("+xuDhxlWRPg");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmSetupMipStatsReport();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDisableMipStatsReport(GuestContext *ctx) {
+    SHADGPU_FORWARD("HHo1BAljZO8");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDisableMipStatsReport();
     SHIM_RETURN();
 }
 
 void shim_sceGnmRequestMipStatsReportAndReset(GuestContext *ctx) {
+    SHADGPU_FORWARD("f85orjx7qts");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmRequestMipStatsReportAndReset();
     SHIM_RETURN();
@@ -2404,24 +2497,28 @@ int32_t sceGnmGetShaderProgramBaseAddress(void) {
 
 // Shims for Draw, Dispatch, and Shaders
 void shim_sceGnmDrawIndex(GuestContext *ctx) {
+    SHADGPU_FORWARD("HlTPoZ-oY7Y");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmDrawIndex(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, ctx->rcx, (uint32_t)ctx->r8, (uint32_t)ctx->r9);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawIndexAuto(GuestContext *ctx) {
+    SHADGPU_FORWARD("GGsn7jMTxw4");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmDrawIndexAuto(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, (uint32_t)ctx->rcx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawIndexOffset(GuestContext *ctx) {
+    SHADGPU_FORWARD("oYM+YzfCm2Y");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmDrawIndexOffset(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, (uint32_t)ctx->rcx, (uint32_t)ctx->r8);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawIndexIndirect(GuestContext *ctx) {
+    SHADGPU_FORWARD("ED9-Fjr8Ta4");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     uint32_t flags = 0;
     if (ctx->rsp && ctx->mem_base) {
@@ -2432,6 +2529,7 @@ void shim_sceGnmDrawIndexIndirect(GuestContext *ctx) {
 }
 
 void shim_sceGnmDrawIndirect(GuestContext *ctx) {
+    SHADGPU_FORWARD("4v+otIIdjqg");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     uint32_t flags = 0;
     if (ctx->rsp && ctx->mem_base) {
@@ -2442,6 +2540,7 @@ void shim_sceGnmDrawIndirect(GuestContext *ctx) {
 }
 
 void shim_sceGnmDrawIndexIndirectCountMulti(GuestContext *ctx) {
+    SHADGPU_FORWARD("thbPcG7E7qk");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     uint32_t vertex_sgpr = 0;
     uint32_t instance_sgpr = 0;
@@ -2456,12 +2555,14 @@ void shim_sceGnmDrawIndexIndirectCountMulti(GuestContext *ctx) {
 }
 
 void shim_sceGnmDrawIndirectCountMulti(GuestContext *ctx) {
+    SHADGPU_FORWARD("cUCo8OvArrw");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDrawIndirectCountMulti();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawIndexIndirectMulti(GuestContext *ctx) {
+    SHADGPU_FORWARD("5q95ravnueg");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     uint32_t instance_sgpr = 0;
     uint32_t flags = 0;
@@ -2474,36 +2575,42 @@ void shim_sceGnmDrawIndexIndirectMulti(GuestContext *ctx) {
 }
 
 void shim_sceGnmDrawIndexMultiInstanced(GuestContext *ctx) {
+    SHADGPU_FORWARD("jHdPvIzlpKc");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDrawIndexMultiInstanced();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDrawOpaqueAuto(GuestContext *ctx) {
+    SHADGPU_FORWARD("stDSYW2SBVM");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmDrawOpaqueAuto();
     SHIM_RETURN();
 }
 
 void shim_sceGnmDispatchDirect(GuestContext *ctx) {
+    SHADGPU_FORWARD("0BzLGljcwBo");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmDispatchDirect(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, (uint32_t)ctx->rcx, (uint32_t)ctx->r8, (uint32_t)ctx->r9);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDispatchIndirect(GuestContext *ctx) {
+    SHADGPU_FORWARD("Z43vKp5k7r0");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmDispatchIndirect(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, (uint32_t)ctx->rcx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmDispatchIndirectOnMec(GuestContext *ctx) {
+    SHADGPU_FORWARD("wED4ZXCFJT0");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmDispatchIndirectOnMec(cmdbuf, (uint32_t)ctx->rsi, ctx->rdx, (uint32_t)ctx->rcx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetVsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("gAhCn6UiU4Y");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *vs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetVsShader(cmdbuf, (uint32_t)ctx->rsi, vs_regs, (uint32_t)ctx->rcx);
@@ -2511,6 +2618,7 @@ void shim_sceGnmSetVsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmUpdateVsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("V31V01UiScY");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *vs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmUpdateVsShader(cmdbuf, (uint32_t)ctx->rsi, vs_regs, (uint32_t)ctx->rcx);
@@ -2518,12 +2626,14 @@ void shim_sceGnmUpdateVsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetEmbeddedVsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("+AFvOEXrKJk");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetEmbeddedVsShader(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, (uint32_t)ctx->rcx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetPsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("bQVd5YzCal0");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *ps_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetPsShader(cmdbuf, (uint32_t)ctx->rsi, ps_regs);
@@ -2531,6 +2641,7 @@ void shim_sceGnmSetPsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetPsShader350(GuestContext *ctx) {
+    SHADGPU_FORWARD("5uFKckiJYRM");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *ps_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetPsShader350(cmdbuf, (uint32_t)ctx->rsi, ps_regs);
@@ -2538,6 +2649,7 @@ void shim_sceGnmSetPsShader350(GuestContext *ctx) {
 }
 
 void shim_sceGnmUpdatePsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("4MgRw-bVNQU");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *ps_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmUpdatePsShader(cmdbuf, (uint32_t)ctx->rsi, ps_regs);
@@ -2545,6 +2657,7 @@ void shim_sceGnmUpdatePsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmUpdatePsShader350(GuestContext *ctx) {
+    SHADGPU_FORWARD("mLVL7N7BVBg");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *ps_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmUpdatePsShader350(cmdbuf, (uint32_t)ctx->rsi, ps_regs);
@@ -2552,12 +2665,14 @@ void shim_sceGnmUpdatePsShader350(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetEmbeddedPsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("X9Omw9dwv5M");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetEmbeddedPsShader(cmdbuf, (uint32_t)ctx->rsi, (uint32_t)ctx->rdx, (uint32_t)ctx->rcx);
     SHIM_RETURN();
 }
 
 void shim_sceGnmSetGsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("UJwNuMBcUAk");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *gs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetGsShader(cmdbuf, (uint32_t)ctx->rsi, gs_regs);
@@ -2565,6 +2680,7 @@ void shim_sceGnmSetGsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmUpdateGsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("nLM2i2+65hA");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *gs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmUpdateGsShader(cmdbuf, (uint32_t)ctx->rsi, gs_regs);
@@ -2572,6 +2688,7 @@ void shim_sceGnmUpdateGsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetHsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("VJNjFtqiF5w");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *hs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetHsShader(cmdbuf, (uint32_t)ctx->rsi, hs_regs, (uint32_t)ctx->rcx);
@@ -2579,6 +2696,7 @@ void shim_sceGnmSetHsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmUpdateHsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("GNlx+y7xPdE");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *hs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmUpdateHsShader(cmdbuf, (uint32_t)ctx->rsi, hs_regs, (uint32_t)ctx->rcx);
@@ -2586,6 +2704,7 @@ void shim_sceGnmUpdateHsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetEsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("FUHG8sQ3R58");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *es_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetEsShader(cmdbuf, (uint32_t)ctx->rsi, es_regs, (uint32_t)ctx->rcx);
@@ -2593,6 +2712,7 @@ void shim_sceGnmSetEsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetLsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("vckdzbQ46SI");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *ls_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetLsShader(cmdbuf, (uint32_t)ctx->rsi, ls_regs, (uint32_t)ctx->rcx);
@@ -2600,6 +2720,7 @@ void shim_sceGnmSetLsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetCsShader(GuestContext *ctx) {
+    SHADGPU_FORWARD("KXltnCwEJHQ");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *cs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetCsShader(cmdbuf, (uint32_t)ctx->rsi, cs_regs);
@@ -2607,6 +2728,7 @@ void shim_sceGnmSetCsShader(GuestContext *ctx) {
 }
 
 void shim_sceGnmSetCsShaderWithModifier(GuestContext *ctx) {
+    SHADGPU_FORWARD("Kx-h-nWQJ8A");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     const uint32_t *cs_regs = (const uint32_t *)recomp_guest_to_host(ctx, ctx->rdx);
     ctx->rax = (uint64_t)(int64_t)sceGnmSetCsShaderWithModifier(cmdbuf, (uint32_t)ctx->rsi, cs_regs, (uint32_t)ctx->rcx);
@@ -2614,6 +2736,7 @@ void shim_sceGnmSetCsShaderWithModifier(GuestContext *ctx) {
 }
 
 void shim_sceGnmGetShaderProgramBaseAddress(GuestContext *ctx) {
+    SHADGPU_FORWARD("nEyFbYUloIM");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmGetShaderProgramBaseAddress();
     SHIM_RETURN();
@@ -2639,6 +2762,7 @@ static void gnm_raise_submit_thread_qos(void) {
 }
 
 void shim_sceGnmSubmitCommandBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("zwY0YV91TTI");
     gnm_raise_submit_thread_qos();
     uint32_t count = (uint32_t)ctx->rdi;
     const uint64_t *dcb_gpu_addrs = (const uint64_t *)recomp_guest_to_host(ctx, ctx->rsi);
@@ -2650,6 +2774,7 @@ void shim_sceGnmSubmitCommandBuffers(GuestContext *ctx) {
 }
 
 void shim_sceGnmSubmitCommandBuffersForWorkload(GuestContext *ctx) {
+    SHADGPU_FORWARD("jRcI8VcgTz4");
     gnm_raise_submit_thread_qos();
     uint32_t workload = (uint32_t)ctx->rdi;
     uint32_t count = (uint32_t)ctx->rsi;
@@ -2662,6 +2787,7 @@ void shim_sceGnmSubmitCommandBuffersForWorkload(GuestContext *ctx) {
 }
 
 void shim_sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx) {
+    SHADGPU_FORWARD("xbxNatawohc");
     gnm_raise_submit_thread_qos();
     uint32_t count = (uint32_t)ctx->rdi;
     const uint64_t *dcb_gpu_addrs = (const uint64_t *)recomp_guest_to_host(ctx, ctx->rsi);
@@ -2682,6 +2808,7 @@ void shim_sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx) {
 }
 
 void shim_sceGnmSubmitAndFlipCommandBuffersForWorkload(GuestContext *ctx) {
+    SHADGPU_FORWARD("Ga6r7H6Y0RI");
     gnm_raise_submit_thread_qos();
     uint32_t workload = (uint32_t)ctx->rdi;
     uint32_t count = (uint32_t)ctx->rsi;
@@ -2704,12 +2831,14 @@ void shim_sceGnmSubmitAndFlipCommandBuffersForWorkload(GuestContext *ctx) {
 }
 
 void shim_sceGnmSubmitDone(GuestContext *ctx) {
+    SHADGPU_FORWARD("yvZ73uQUqrk");
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmSubmitDone();
     SHIM_RETURN();
 }
 
 void shim_sceGnmRequestFlipAndSubmitDone(GuestContext *ctx) {
+    SHADGPU_FORWARD("gObODli-OH8");
     uint64_t gpu_addr = ctx->rdi;
     uint32_t gpu_addr_size_in_bytes = (uint32_t)ctx->rsi;
     uint32_t vo_handle = (uint32_t)ctx->rdx;
@@ -2721,6 +2850,7 @@ void shim_sceGnmRequestFlipAndSubmitDone(GuestContext *ctx) {
 }
 
 void shim_sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx) {
+    SHADGPU_FORWARD("6YRHhh5mHCs");
     uint64_t workload = ctx->rdi;
     uint64_t gpu_addr = ctx->rsi;
     uint32_t gpu_addr_size_in_bytes = (uint32_t)ctx->rdx;
@@ -2777,6 +2907,7 @@ int32_t sceGnmDrawIndirectMulti(uint32_t *cmdbuf, uint32_t size, uint32_t data_o
 }
 
 void shim_sceGnmDrawIndirectMulti(GuestContext *ctx) {
+    SHADGPU_FORWARD("f5QQLp9rzGk");
     uint32_t *cmdbuf = (uint32_t *)recomp_guest_to_host(ctx, ctx->rdi);
     uint32_t instance_sgpr = 0;
     uint32_t flags = 0;
@@ -2811,11 +2942,13 @@ void shim_sceGnmDrawIndirectMulti(GuestContext *ctx) {
 // Both return SCE_OK, as shadPS4 does (its stubs only log).
 // ---------------------------------------------------------------------------------
 void shim_Func_4774D83BB4DDBF9A(GuestContext *ctx) {
+    SHADGPU_FORWARD("R3TYO7Tdv5o");
     ctx->rax = 0;
     SHIM_RETURN();
 }
 
 void shim_Func_BADE7B4C199140DD(GuestContext *ctx) {
+    SHADGPU_FORWARD("ut57TBmRQN0");
     ctx->rax = 0;
     SHIM_RETURN();
 }
