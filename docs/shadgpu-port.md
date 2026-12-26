@@ -69,3 +69,13 @@ the NDK build and the runtime glue are written but not yet built with the NDK.
 - Presentation: the library blits to the `ANativeWindow` from `ps4_android_window_acquire` (waits up to 30 s).
 - Unverified: everything on a device. Open: sceKernel time/process/userservice stubs are minimal, the Presenter has
   no overlay, the identity view needs 2x the virtual address space (the runtime already halves its default size).
+
+## Host writes into guest memory (Dec 26)
+
+The video core tracks CPU writes with page protection on the guest's own view. A write the host makes
+for the guest (a file read into a guest buffer, which is how P.T. streams texture mips from
+`texture.qar`) goes through the kernel: it fails with EFAULT on a protected page and never reaches the
+tracker, so the texture cache kept stale or never-filled images. `ps4_shadgpu_guest_write()` (bridge)
+calls `shadgpu_guest_write()` (library), which runs the same invalidation a CPU write fault runs. It is
+called before `read`/`pread` into guest memory in the VFS and in the syscall layer; `pread` retries on
+EFAULT because the GPU thread can protect the pages again before the kernel writes.

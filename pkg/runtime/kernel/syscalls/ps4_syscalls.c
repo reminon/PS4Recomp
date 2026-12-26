@@ -4,6 +4,7 @@
 #include "ps4_hitch.h"
 #include "ps4_net.h"
 #include "ps4_net_core.h"
+#include "ps4_shadgpu.h"
 #include "ps4_vfs.h"
 #include "recomp_runtime.h"
 #include <dirent.h>
@@ -1571,6 +1572,7 @@ void shim_syscall(GuestContext *ctx) {
     uint64_t buf = ctx->rdx;
     size_t count = (size_t)ctx->rcx;
     ssize_t ret;
+    ps4_shadgpu_guest_write(ctx->mem_base + buf, count);
     PS4_HITCH_TIMED(PS4_HITCH_IO, ret = read(fd, ctx->mem_base + buf, count));
     if (ret < 0)
       set_guest_errno(ctx, errno);
@@ -1706,6 +1708,7 @@ void shim_syscall(GuestContext *ctx) {
     } else {
       if (!(flags & 0x1000) && fd >= 0) {
         ssize_t nread;
+        ps4_shadgpu_guest_write(ctx->mem_base + alloc_addr, len);
         PS4_HITCH_TIMED(PS4_HITCH_IO,
                         nread =
                             pread(fd, ctx->mem_base + alloc_addr, len, offset));

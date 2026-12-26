@@ -337,6 +337,18 @@ extern "C" void* shadgpu_resolve(const char* nid) {
     return it == table.end() ? nullptr : it->second;
 }
 
+// The host is about to write guest memory itself (a file read into a guest buffer). Such a write
+// goes through the kernel, so it neither raises a fault on tracked pages (it fails with EFAULT
+// instead) nor reaches the page tracking. Tell the video core now so it drops the protection and
+// treats the range as modified by the CPU.
+extern "C" void shadgpu_guest_write(uint64_t addr, uint64_t size) {
+    Vulkan::Rasterizer* rasterizer = Core::Memory::Instance()->GetRasterizer();
+    if (rasterizer == nullptr || size == 0) {
+        return;
+    }
+    rasterizer->InvalidateMemory(addr, size, false);
+}
+
 extern "C" int shadgpu_handle_fault(void* ucontext, void* fault_addr) {
     return Core::Signals::Instance()->DispatchAccessViolation(ucontext, fault_addr) ? 1 : 0;
 }

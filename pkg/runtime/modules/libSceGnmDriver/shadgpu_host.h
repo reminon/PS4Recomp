@@ -42,6 +42,9 @@ void shadgpu_init(void);
 // Offers a fault on a tracked guest page to the video core. fault_addr is the guest address,
 // ucontext the signal context (used to tell reads from writes). Returns non-zero when handled.
 int shadgpu_handle_fault(void* ucontext, void* fault_addr);
+// The host is about to write [addr, addr + size) of guest memory itself, for example a file read
+// into a guest buffer. Unprotects tracked pages and marks the range as changed by the CPU.
+void shadgpu_guest_write(uint64_t addr, uint64_t size);
 // Resolve a registered function by NID (as in PS4 symbol names). Returns null when unknown.
 void* shadgpu_resolve(const char* nid);
 

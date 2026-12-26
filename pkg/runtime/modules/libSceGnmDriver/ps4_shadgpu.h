@@ -7,6 +7,7 @@
 #define PS4_SHADGPU_H
 
 #include "recomp_context.h"
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -24,6 +25,11 @@ int ps4_shadgpu_forward(GuestContext *ctx, const char *nid);
 
 // A guest access to a page shadgpu tracks faulted at host address fault_addr: 1 when handled.
 int ps4_shadgpu_fault(void *ucontext, void *fault_addr);
+
+// The runtime is about to write size bytes at host_ptr inside guest memory from the kernel side (a
+// file read into a guest buffer). Page tracking cannot see such writes and they fail on protected
+// pages, so call this first. Does nothing when shadgpu is not active.
+void ps4_shadgpu_guest_write(const void *host_ptr, size_t size);
 
 #ifdef __cplusplus
 }

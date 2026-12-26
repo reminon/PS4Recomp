@@ -38,6 +38,7 @@ extern void shadgpu_set_window(void *native_window, int width, int height) __att
 extern void shadgpu_init(void) __attribute__((weak));
 extern void *shadgpu_resolve(const char *nid) __attribute__((weak));
 extern int shadgpu_handle_fault(void *ucontext, void *fault_addr) __attribute__((weak));
+extern void shadgpu_guest_write(uint64_t addr, uint64_t size) __attribute__((weak));
 
 // Set by recomp_init_runtime when guest memory is a shared mapping with an identity view.
 extern int g_guest_identity_view;
@@ -275,6 +276,14 @@ int ps4_shadgpu_fault(void *ucontext, void *fault_addr) {
     return shadgpu_handle_fault(ucontext, (void *)(uintptr_t)a);
 }
 
+void ps4_shadgpu_guest_write(const void *host_ptr, size_t size) {
+    if (!g_active || !shadgpu_guest_write || !g_ctx || size == 0) return;
+    const uint64_t p = (uint64_t)(uintptr_t)host_ptr;
+    const uint64_t base = (uint64_t)(uintptr_t)g_ctx->mem_base;
+    if (p < base || p - base >= g_ctx->mem_size) return;
+    shadgpu_guest_write(p - base, size);
+}
+
 #else // !__ANDROID__: shadgpu is an Android-only video core.
 
 int ps4_shadgpu_active(void) { return 0; }
@@ -287,6 +296,10 @@ int ps4_shadgpu_fault(void *ucontext, void *fault_addr) {
     (void)ucontext;
     (void)fault_addr;
     return 0;
+}
+void ps4_shadgpu_guest_write(const void *host_ptr, size_t size) {
+    (void)host_ptr;
+    (void)size;
 }
 
 #endif

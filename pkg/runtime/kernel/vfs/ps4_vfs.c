@@ -1,6 +1,7 @@
 #include "ps4_vfs.h"
 #include "ps4_pak.h"
 #include "ps4_datx.h"
+#include "ps4_shadgpu.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1180,13 +1181,22 @@ int ps4_vfs_open(const char *guest_path, int host_flags, mode_t mode) {
 }
 
 ssize_t ps4_vfs_read(int fd, void *buf, size_t count) {
+  // A read into guest memory is a write the GPU page tracking cannot see (see ps4_shadgpu.h).
+  ps4_shadgpu_guest_write(buf, count);
   const ssize_t r = vfs_read_impl(fd, buf, count);
   at9_trace_note("read", fd, count, -1, (long long)r);
   return r;
 }
 
 ssize_t ps4_vfs_pread(int fd, void *buf, size_t count, off_t offset) {
-  const ssize_t r = vfs_pread_impl(fd, buf, count, offset);
+  ps4_shadgpu_guest_write(buf, count);
+  ssize_t r = vfs_pread_impl(fd, buf, count, offset);
+  // The GPU thread can protect the pages again between the call above and the kernel's write. The
+  // read is repeatable, so look again.
+  for (int attempt = 0; r < 0 && errno == EFAULT && attempt < 8; attempt++) {
+    ps4_shadgpu_guest_write(buf, count);
+    r = vfs_pread_impl(fd, buf, count, offset);
+  }
   at9_trace_note("pread", fd, count, (long long)offset, (long long)r);
   return r;
 }
