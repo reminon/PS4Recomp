@@ -1038,6 +1038,7 @@ struct SvInfo {
     int vkfmt = 0;
 } g_sv;
 bool g_trace_bind = false;
+uint64_t g_const_target = 0; // while binding the stages of a draw whose guest buffers are logged (the light draws, once per window)
 
 #ifdef __ANDROID__
 extern "C" uint32_t ps4_pad_debug_share_count(void);
@@ -2074,12 +2075,12 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
             if (valid && ps4gnm::DecodeBuffer(v, &bd) && bd.valid && bd.size) {
                 size_bytes = bd.size;
                 ok = CopyGuest(bd.address, bd.size, 16, &sl);
-                if (ok && g_trace_bind && !compute) {
+                if (ok && (g_trace_bind || g_const_target) && !compute) {
                     // Debug (traced frame): the first 16 dwords of every guest buffer the draw reads, as floats.
                     const float* f = (const float*)sl.host;
-                    const uint32_t n = std::min<uint32_t>(bd.size, 64) / 4;
-                    char txt[600];
-                    int o = snprintf(txt, sizeof txt, "  buffer %u: 0x%llx size %u:", i, (unsigned long long)bd.address, bd.size);
+                    const uint32_t n = std::min<uint32_t>(bd.size, g_const_target ? 128 : 64) / 4;
+                    char txt[900];
+                    int o = snprintf(txt, sizeof txt, "  %sbuffer %u: 0x%llx size %u:", g_const_target ? "light draw constants, " : "", i, (unsigned long long)bd.address, bd.size);
                     for (uint32_t k = 0; k < n && o < (int)sizeof txt - 16; ++k) o += snprintf(txt + o, sizeof txt - o, " %.3g", f[k]);
                     DLOG("%s\n", txt);
                 }
@@ -2695,6 +2696,7 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         g_trace_bind = ta && DebugFrameNow();
         if (g_trace_bind) DLOG("bindings of draw #%llu:\n", (unsigned long long)D.drawn + 1);
         g_occ_cur = -1;
+        g_const_target = 0;
         if (g_trace_bind && g_occ_n < kOccMax) {
             if (g_occ == VK_NULL_HANDLE) {
                 VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -3019,8 +3021,26 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     StageOut vso, pso;
     {
         ProfScope prof(kProfBind);
+        {
+            // Once per 120 presents (when the stats are printed): the guest buffers of the first draws into each light buffer
+            static uint64_t window = ~0ull;
+            static int left[2];
+            if (D.presented % 120 == 3 && D.presented != window) { window = D.presented; left[0] = left[1] = 3; }
+            g_const_target = 0;
+            if (D.presented == window) {
+                const uint64_t a = rs.color[0].address;
+                const int k = a == 0x134700000ull ? 0 : a == 0x134f00000ull ? 1 : -1;
+                if (k >= 0 && left[k] > 0) {
+                    left[k]--;
+                    g_const_target = a;
+                    DLOG("frame %llu, draw into light buffer 0x%llx (vs 0x%llx ps 0x%llx):\n", (unsigned long long)D.presented,
+                         (unsigned long long)a, (unsigned long long)vs->code_addr, ps ? (unsigned long long)ps->code_addr : 0ull);
+                }
+            }
+        }
         if (!BindStage(vs, vs_ud, regs, &vso)) return true;
         if (ps && !BindStage(ps, ps_ud, regs, &pso)) return true;
+        g_const_target = 0;
     }
     lap.skip();
     // A pass has to end only when the draw samples one of the targets it renders into: what was written by earlier
