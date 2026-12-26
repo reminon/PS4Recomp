@@ -19,7 +19,7 @@ namespace Common {
 // The exception syndrome register of the fault, from the esr_context record the kernel appends
 // to the signal frame. Zero when the frame has none.
 static u64 LinuxArm64Esr(void* ctx) {
-    constexpr u32 ESR_MAGIC = 0x45535201;
+    constexpr u32 EsrMagic = 0x45535201;
     auto* uc = static_cast<ucontext_t*>(ctx);
     auto* p = reinterpret_cast<u8*>(uc->uc_mcontext.__reserved);
     auto* end = p + sizeof(uc->uc_mcontext.__reserved);
@@ -29,7 +29,7 @@ static u64 LinuxArm64Esr(void* ctx) {
         if (magic == 0 || size < 8) {
             break;
         }
-        if (magic == ESR_MAGIC) {
+        if (magic == EsrMagic) {
             return *reinterpret_cast<u64*>(p + 8);
         }
         p += size;
