@@ -2477,7 +2477,9 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     for (const auto& b : cs->bufs)
         if (b.type == GCN_BUFFER_SHARED_MEMORY || b.type == GCN_BUFFER_FAULT_BUFFER) return false;
     FillSig fsig;
-    const bool fill_cand = FillSignature(cs, ud, x, y, z, &fsig);
+    // Off unless PS4_VK_FILL_EMU=1: it saved no time on P.T. and may skip compute work that only looks like a fill.
+    static const bool fill_emu = getenv("PS4_VK_FILL_EMU") != nullptr;
+    const bool fill_cand = fill_emu && FillSignature(cs, ud, x, y, z, &fsig);
     if (fill_cand && (D.colors.count(fsig.dst) || D.meta.count(fsig.dst) || D.htiles.count(fsig.dst))) {
         auto fit = g_fill_cache.find(fsig.key);
         if (fit != g_fill_cache.end()) {
