@@ -136,6 +136,8 @@ struct Tex {
     uint64_t seen_epoch = ~0ull;     // D.storage_epoch when dec_epoch was last checked
     uint64_t exact = 0;       // debug (PS4_VK_TEX_CHECK): hash of every guest byte of the texture when it was uploaded
     uint64_t exact_frame = 0; // the presented frame of that upload
+    uint64_t made_frame = 0;  // the presented frame it was made at
+    uint32_t dec_mask = 0;    // levels that were copied from GPU-written storage images when it was made
     std::map<uint64_t, VkImageView> views;
 };
 
@@ -1364,6 +1366,7 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         t->seen_epoch = D.storage_epoch;
         t->hash_frame = D.presented;
         t->full_frame = D.presented;
+        t->made_frame = D.presented;
         t->quick = have_quick ? quick : QuickHash(img.address, lay.total_size);
         t->bytes = lay.total_size;
         const VkExtent3D ext{img.width, img.height, d3 ? img.depth : 1};
@@ -1429,6 +1432,8 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
         }
         if (!regions.empty())
             vkCmdCopyBufferToImage(cmd, st.buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(), regions.data());
+        for (uint32_t m = 0; m < levels && m < 32; ++m)
+            if (dec_src[m]) t->dec_mask |= 1u << m;
         uint32_t from_gpu = 0;
         for (uint32_t m = 0; m < levels; ++m) {
             if (!dec_src[m]) continue;
@@ -1467,6 +1472,29 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
     }
     Tex* t = slot.get();
     t->last_use = D.tick;
+    if (g_const_target && img.pixel.compressed && !d3 && !d1 && !cube && layers == 1) {
+        // Debug (the light and G-buffer draws, once per 120 presents): which levels of this texture come from GPU decodes, and
+        // which have guest bytes, now and when it was made
+        const uint32_t bw = img.pixel.block_width ? img.pixel.block_width : 1, bh = img.pixel.block_height ? img.pixel.block_height : 1;
+        uint32_t dec_now = 0, guest_nz = 0;
+        for (uint32_t m = 0; m < levels && m < 32; ++m) {
+            if (DecodedLevel(img.address + lay.mips[m].offset, (std::max(1u, img.width >> m) + bw - 1) / bw,
+                             (std::max(1u, img.height >> m) + bh - 1) / bh, img.pixel.bytes_per_block))
+                dec_now |= 1u << m;
+            const uint64_t a = img.address + lay.mips[m].offset;
+            const uint64_t n = std::min<uint64_t>((uint64_t)lay.mips[m].pitch * lay.mips[m].height * img.pixel.bytes_per_block, D.g->mem_size - std::min(a, D.g->mem_size));
+            bool nz = false;
+            for (uint64_t i = 0; !nz && i + 8 <= n; i += 8) {
+                uint64_t w;
+                memcpy(&w, D.g->mem_base + a + i, 8);
+                nz = w != 0;
+            }
+            if (nz) guest_nz |= 1u << m;
+        }
+        DLOG("  probe texture 0x%llx %ux%u fmt %d levels %u: made at frame %llu with GPU-decoded levels 0x%x, GPU-decoded now 0x%x, "
+             "guest bytes non-zero in levels 0x%x\n", (unsigned long long)img.address, img.width, img.height, (int)fmt, levels,
+             (unsigned long long)t->made_frame, t->dec_mask, dec_now, guest_nz);
+    }
     {
         static const bool check = getenv("PS4_VK_TEX_CHECK") != nullptr;
         if (check && t->exact) {
@@ -3026,16 +3054,16 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         {
             // Once per 120 presents (when the stats are printed): the guest buffers of the first draws into each light buffer
             static uint64_t window = ~0ull;
-            static int left[2];
-            if (D.presented % 120 == 3 && D.presented != window) { window = D.presented; left[0] = left[1] = 3; }
+            static int left[3];
+            if (D.presented % 120 == 3 && D.presented != window) { window = D.presented; left[0] = left[1] = 3, left[2] = 8; }
             g_const_target = 0;
             if (D.presented == window) {
                 const uint64_t a = rs.color[0].address;
-                const int k = a == 0x134700000ull ? 0 : a == 0x134f00000ull ? 1 : -1;
+                const int k = a == 0x134700000ull ? 0 : a == 0x134f00000ull ? 1 : (a == 0x135700000ull || a == 0x135f00000ull || a == 0x136700000ull || a == 0x136f00000ull) ? 2 : -1;
                 if (k >= 0 && left[k] > 0) {
                     left[k]--;
                     g_const_target = a;
-                    DLOG("frame %llu, draw into light buffer 0x%llx (vs 0x%llx ps 0x%llx):\n", (unsigned long long)D.presented,
+                    DLOG("frame %llu, draw into light or G-buffer target 0x%llx (vs 0x%llx ps 0x%llx):\n", (unsigned long long)D.presented,
                          (unsigned long long)a, (unsigned long long)vs->code_addr, ps ? (unsigned long long)ps->code_addr : 0ull);
                 }
             }
