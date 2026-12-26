@@ -3322,11 +3322,21 @@ float HalfToFloat(uint16_t h) {
     return (h & 0x8000) ? -f : f;
 }
 
+float UFloat(uint32_t v, int mant) {
+    const uint32_t e = (v >> mant) & 31, m = v & ((1u << mant) - 1);
+    if (e == 0) return std::ldexp((float)m, -14 - mant);
+    if (e == 31) return m ? NAN : INFINITY;
+    return std::ldexp(1.0f + (float)m / (float)(1u << mant), (int)e - 15);
+}
+
 void LogSmallTargets() {
     for (auto& kv : D.colors) {
         Target* t = kv.second.get();
-        if (!t || t->fmt != VK_FORMAT_R16G16B16A16_SFLOAT || t->w > 256 || t->h > 256 || t->samples != 1 || t->layers != 1 || t->volume) continue;
-        const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * 8;
+        if (!t || t->samples != 1 || t->layers != 1 || t->volume) continue;
+        const bool half4 = t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT, rg11 = t->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        if (!(half4 && (t->w <= 256 || t->w == 960)) && !(rg11 && t->w >= 960)) continue;
+        const uint32_t bpp = half4 ? 8 : 4;
+        const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * bpp;
         if (g_readback.size < bytes) {
             FreeChunk(g_readback);
             if (!MakeHostBuffer(bytes + (bytes >> 2), VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_readback)) return;
@@ -3345,19 +3355,38 @@ void LogSmallTargets() {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         D.written_since_barrier = false;
         ps4draw::Flush(true);
-        const uint16_t* h = (const uint16_t*)g_readback.map;
+        const uint32_t step_x = std::max(1u, t->w / 256), step_y = std::max(1u, t->h / 256);
         double sum[4] = {};
-        uint64_t nan = 0, inf = 0;
-        const size_t n = (size_t)t->w * t->h;
-        for (size_t i = 0; i < n; ++i)
-            for (int c = 0; c < 4; ++c) {
-                const float v = HalfToFloat(h[i * 4 + c]);
-                if (std::isnan(v)) ++nan;
-                else if (std::isinf(v)) ++inf;
-                else sum[c] += v;
+        uint64_t nan = 0, inf = 0, n = 0, lit = 0;
+        for (uint32_t y = 0; y < t->h; y += step_y)
+            for (uint32_t x = 0; x < t->w; x += step_x) {
+                float v[4] = {0, 0, 0, 0};
+                const size_t px = (size_t)y * t->w + x;
+                if (half4) {
+                    const uint16_t* h = (const uint16_t*)g_readback.map + px * 4;
+                    for (int c = 0; c < 4; ++c) v[c] = HalfToFloat(h[c]);
+                } else {
+                    uint32_t w;
+                    memcpy(&w, g_readback.map + px * 4, 4);
+                    v[0] = UFloat(w & 0x7ff, 6);
+                    v[1] = UFloat((w >> 11) & 0x7ff, 6);
+                    v[2] = UFloat((w >> 22) & 0x3ff, 5);
+                }
+                ++n;
+                bool any = false;
+                for (int c = 0; c < 4; ++c) {
+                    if (std::isnan(v[c])) ++nan;
+                    else if (std::isinf(v[c])) ++inf;
+                    else {
+                        sum[c] += v[c];
+                        any = any || (c < 3 && v[c] > 0.001f);
+                    }
+                }
+                lit += any;
             }
-        DLOG("  small target 0x%llx %ux%u: mean %.4f %.4f %.4f %.4f, %llu NaN, %llu Inf\n", (unsigned long long)kv.first, t->w, t->h,
-             sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, (unsigned long long)nan, (unsigned long long)inf);
+        DLOG("  target 0x%llx %ux%u fmt %d: mean %.4f %.4f %.4f %.4f, %.1f%% of pixels not black, %llu NaN, %llu Inf\n", (unsigned long long)kv.first,
+             t->w, t->h, (int)t->fmt, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, 100.0 * lit / n, (unsigned long long)nan,
+             (unsigned long long)inf);
     }
     DLOG("  textures made from guest memory that was all zero so far: %llu\n", (unsigned long long)g_zero_textures);
     DLOG("  device memory for images and buffers allocated so far: %.1f MB, %llu allocations failed; %zu colour targets, %zu depth targets, %zu textures\n",
