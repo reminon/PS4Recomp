@@ -30,3 +30,18 @@ renderer snapshots textures per draw, while shadPS4 keeps one image per guest al
 5. Run P.T.; compare against the darkening.
 
 Nothing here can be compiled in the cloud sandbox; each phase is verified by the user's NDK build.
+
+## Update (Dec 26, later)
+
+- Import base changed to shadPS4 `32021e4`, the commit `3rdparty/gcn-recompiler` is based on, so video_core and the
+  recompiler agree on the API. Dec 25 head does not (needs `num_class`, `OrderedCountUtility`, ...). Work is on
+  branch `shadgpu-wip` (worktree), not on this branch.
+- The upstream shader recompiler cannot be used as is on ARM: its SRT pass is an x86 JIT. gcn-recompiler's copy
+  replaces it with a bytecode walker, so shadgpu links gcn-recompiler's `shader_recompiler` (no second copy).
+- Memory model: shadPS4 uses guest addresses as host pointers. Decision: guest memory becomes shared-memory
+  backed (memfd) with an identity-address view for the GPU library; the `mem_base + addr` view keeps the
+  write protection that invalidates cached textures and buffers. Upstream code stays unmodified.
+- Host check (`clang -fsyntax-only`, host Vulkan/fmt/boost/VMA/robin-map/magic_enum/abseil/imgui headers):
+  19 of 42 video_core/gnmdriver/videoout files compile. Remaining: window/presenter/swapchain/instance/platform
+  (SDL, input, devtools, imgui layers: to be replaced by an Android presenter on our surface), host shader
+  headers (glslang), renderdoc, miniz, a few kernel headers.
