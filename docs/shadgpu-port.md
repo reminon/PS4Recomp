@@ -79,3 +79,9 @@ tracker, so the texture cache kept stale or never-filled images. `ps4_shadgpu_gu
 calls `shadgpu_guest_write()` (library), which runs the same invalidation a CPU write fault runs. It is
 called before `read`/`pread` into guest memory in the VFS and in the syscall layer; `pread` retries on
 EFAULT because the GPU thread can protect the pages again before the kernel writes.
+
+Also, `TextureCache::InvalidateMemoryFromGPU` (upstream: exact base address only) now marks every
+overlapping image that the GPU has not drawn into as GpuDirty. P.T. fills streamed mip tails with
+compute shaders at offsets inside texture pools; the images that cover those addresses started at a
+different base and kept showing the previous contents. Hooks for `readv`/`preadv` and the AIO read
+path were added next to the `read`/`pread` ones.

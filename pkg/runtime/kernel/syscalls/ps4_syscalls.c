@@ -365,7 +365,17 @@ void shim_read(GuestContext *ctx) {
 static ssize_t vfs_readv_common(int fd, const struct iovec *iov, int iovcnt,
                                 off_t offset) {
   if (!ps4_vfs_is_virtual_fd(fd)) {
-    return offset < 0 ? readv(fd, iov, iovcnt) : preadv(fd, iov, iovcnt, offset);
+    for (int i = 0; i < iovcnt; i++)
+      ps4_shadgpu_guest_write(iov[i].iov_base, iov[i].iov_len);
+    ssize_t r = offset < 0 ? readv(fd, iov, iovcnt) : preadv(fd, iov, iovcnt, offset);
+    // The GPU thread can protect the pages again before the kernel writes. A positioned read can
+    // be repeated.
+    for (int attempt = 0; offset >= 0 && r < 0 && errno == EFAULT && attempt < 8; attempt++) {
+      for (int i = 0; i < iovcnt; i++)
+        ps4_shadgpu_guest_write(iov[i].iov_base, iov[i].iov_len);
+      r = preadv(fd, iov, iovcnt, offset);
+    }
+    return r;
   }
   ssize_t total = 0;
   for (int i = 0; i < iovcnt; i++) {

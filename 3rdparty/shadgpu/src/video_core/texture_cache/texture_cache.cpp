@@ -198,10 +198,14 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
         if (image.info.guest_address != address) {
-            return;
+            // A write that starts inside the image, such as a compute shader filling a streamed
+            // mip tail or one slice of a texture pool, still makes it stale. Images the GPU draws
+            // into keep the base address rule, since re-uploading would replace their contents
+            // with guest memory.
+            if (True(image.flags & ImageFlagBits::GpuModified)) {
+                return;
+            }
         }
         // Ensure image is reuploaded when accessed again.
         image.flags |= ImageFlagBits::GpuDirty;

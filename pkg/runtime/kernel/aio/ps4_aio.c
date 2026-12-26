@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ps4_aio.h"
+#include "ps4_shadgpu.h"
 #include "recomp_runtime.h"
 #include <errno.h>
 #include <pthread.h>
@@ -349,7 +350,13 @@ static void execute_read_request(GuestContext *ctx, const OrbisKernelAioRWReques
     size_t nbyte = (size_t)req->nbyte;
     off_t offset = (off_t)req->offset;
 
+    // A read into guest memory is a write the GPU page tracking cannot see (see ps4_shadgpu.h).
+    ps4_shadgpu_guest_write(buf, nbyte);
     ssize_t ret = pread(fd, buf, nbyte, offset);
+    for (int attempt = 0; ret < 0 && errno == EFAULT && attempt < 8; attempt++) {
+        ps4_shadgpu_guest_write(buf, nbyte);
+        ret = pread(fd, buf, nbyte, offset);
+    }
 
     if (req->result) {
         OrbisKernelAioResult *res = (OrbisKernelAioResult *)(ctx->mem_base + req->result);
