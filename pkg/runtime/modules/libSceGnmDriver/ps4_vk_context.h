@@ -32,6 +32,7 @@ struct Context {
     // and VK_KHR_dynamic_rendering when the device has it (the renderer needs it).
     VkPhysicalDeviceFeatures features{};
     bool dynamic_rendering = false;
+    bool host_query_reset = false; // vkResetQueryPool from the host (occlusion query pools are reset after their results are read)
     PFN_vkCmdBeginRenderingKHR cmd_begin_rendering = nullptr;
     PFN_vkCmdEndRenderingKHR cmd_end_rendering = nullptr;
     std::mutex queue_mu; // vkQueueSubmit / vkQueuePresentKHR / vkQueueWaitIdle

@@ -576,18 +576,9 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t y, u
     R.n_skipped_dispatches.fetch_add(1, std::memory_order_relaxed);
 }
 
-// EVENT_WRITE ZPASS_DONE: with no draws rendered the samples counted are 0: every backend's slot
-// gets a 0 count with the valid bit, after the work before it.
-void ZpassDone(uint64_t addr, uint32_t backends) {
-    GuestContext* ctx = R.gctx;
-    AfterGpu([ctx, addr, backends] {
-        if (!ctx || !ctx->mem_base || addr == 0 || addr >= ctx->mem_size ||
-            (uint64_t)backends * 16 > ctx->mem_size - addr)
-            return;
-        uint64_t* r = (uint64_t*)(ctx->mem_base + addr);
-        for (uint32_t i = 0; i < backends; ++i) r[i * 2] = 0x8000000000000000ull;
-    });
-}
+// EVENT_WRITE ZPASS_DONE: an occlusion query's begin or end, handled by the draw path, which counts the samples
+// the draws passed (Vulkan occlusion queries) and writes the running count after the work before the event.
+void ZpassDone(uint64_t addr, uint32_t backends) { vkr::ZpassDoneImpl(R.gctx, addr, backends); }
 
 } // namespace ps4draw
 

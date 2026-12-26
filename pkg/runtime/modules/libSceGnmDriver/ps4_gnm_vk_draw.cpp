@@ -2570,6 +2570,124 @@ bool DispatchImpl(GuestContext* ctx, const uint32_t* regs, uint32_t x, uint32_t 
     return true;
 }
 
+namespace {
+
+// ---- Occlusion queries (ZPASS_DONE) -------------------------------------------------------------------------------
+// The game begins and ends occlusion queries with ZPASS_DONE events (a query's count is the DB's running ZPASS counter at
+// its end minus at its begin) and culls what a query reports as not visible. While a query is open, every draw that
+// counts (DB_COUNT_CONTROL bit 0, ZPASS_INCREMENT_DISABLE, clear) runs inside a Vulkan occlusion query taken from a ring
+// of queries; the queries counted between two events belong to the later event, which after the GPU adds their samples to
+// the running count and writes it to the guest (backend 0's slot; the others get 0 with the valid bit).
+struct OcclRing {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    bool tried = false;
+    static constexpr uint32_t kN = 16384;
+    uint32_t head = 0;                 // next query to hand out (CP thread)
+    std::atomic<uint32_t> tail{0};     // oldest query still in use (set by the fence actions, in order)
+    uint32_t interval_start = 0;       // first query since the last event
+    uint32_t interval_n = 0;
+    bool counting = false;             // a query is open
+    std::vector<std::pair<uint64_t, uint64_t>> open; // begin address, present index at its begin
+    uint64_t events = 0, counted_draws = 0, dropped_draws = 0;
+    uint64_t total = 0;                // the running count (fence actions only)
+    bool precise = false;
+};
+OcclRing g_oc;
+
+bool OcclEnsure() {
+    if (g_oc.pool != VK_NULL_HANDLE) return true;
+    if (g_oc.tried || !D.vk || !D.vk->device) return false;
+    g_oc.tried = true;
+    if (!D.vk->host_query_reset) {
+        DLOG("occlusion queries: the device cannot reset query pools from the host; queries report 0 samples\n");
+        return false;
+    }
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+    qi.queryCount = OcclRing::kN;
+    if (vkCreateQueryPool(D.vk->device, &qi, nullptr, &g_oc.pool) != VK_SUCCESS) {
+        g_oc.pool = VK_NULL_HANDLE;
+        DLOG("occlusion queries: query pool creation failed; queries report 0 samples\n");
+        return false;
+    }
+    vkResetQueryPool(D.vk->device, g_oc.pool, 0, OcclRing::kN);
+    g_oc.precise = D.vk->features.occlusionQueryPrecise == VK_TRUE;
+    DLOG("occlusion queries: %u-query ring, precise %d\n", OcclRing::kN, (int)g_oc.precise);
+    return true;
+}
+
+// A query for the draw about to be recorded, or -1 (no query open, the draw does not count, or the ring is full).
+int32_t OcclTake(uint32_t count_control) {
+    if (!g_oc.counting || (count_control & 1) || g_oc.pool == VK_NULL_HANDLE) return -1;
+    if (g_oc.head - g_oc.tail.load(std::memory_order_acquire) >= OcclRing::kN) {
+        if (!g_oc.dropped_draws++) DLOG("occlusion queries: the ring is full, draws are not counted (logged once)\n");
+        return -1;
+    }
+    const uint32_t q = g_oc.head++ % OcclRing::kN;
+    if (g_oc.interval_n == 0) g_oc.interval_start = q;
+    g_oc.interval_n++;
+    g_oc.counted_draws++;
+    return (int32_t)q;
+}
+
+} // namespace
+
+void ZpassDoneImpl(GuestContext* ctx, uint64_t addr, uint32_t backends) {
+    auto zero = [ctx, addr, backends](uint64_t value) {
+        if (!ctx || !ctx->mem_base || addr == 0 || addr >= ctx->mem_size || (uint64_t)backends * 16 > ctx->mem_size - addr) return;
+        uint64_t* r = (uint64_t*)(ctx->mem_base + addr);
+        constexpr uint64_t kValid = 0x8000000000000000ull;
+        r[0] = (value & ~kValid) | kValid;
+        for (uint32_t i = 1; i < backends; ++i) r[i * 2] = kValid;
+    };
+    if (!D.ok || !OcclEnsure()) {
+        // no draws are rendered: the samples counted are 0, with the valid bit, after the work before the event
+        AfterGpu([=] { zero(0); });
+        return;
+    }
+    OcclRing& o = g_oc;
+    o.events++;
+    // queries never ended stop counting after two presents
+    const uint64_t now = D.presented;
+    size_t kept = 0;
+    for (size_t i = 0; i < o.open.size(); ++i)
+        if (now <= o.open[i].second + 2) o.open[kept++] = o.open[i];
+    o.open.resize(kept);
+    // an end (the begin address + 8 of an open query), or a begin
+    bool ended = false;
+    for (size_t i = o.open.size(); i-- > 0;) {
+        if (o.open[i].first == addr - 8) {
+            o.open.erase(o.open.begin() + (std::ptrdiff_t)i);
+            ended = true;
+            break;
+        }
+    }
+    if (!ended) o.open.emplace_back(addr, now);
+    const uint32_t first = o.interval_start, n = o.interval_n;
+    o.interval_n = 0;
+    o.counting = !o.open.empty();
+    VkDevice dev = D.vk->device;
+    VkQueryPool pool = o.pool;
+    AfterGpu([=] {
+        OcclRing& r = g_oc;
+        uint64_t sum = 0;
+        uint32_t done = 0;
+        while (done < n) {
+            const uint32_t q = (first + done) % OcclRing::kN;
+            const uint32_t chunk = std::min(n - done, OcclRing::kN - q);
+            std::vector<uint64_t> v(chunk, 0);
+            // the GPU is past the work that wrote them; an unavailable result counts 0
+            vkGetQueryPoolResults(dev, pool, q, chunk, chunk * 8, v.data(), 8, VK_QUERY_RESULT_64_BIT);
+            for (uint64_t x : v) sum += x;
+            vkResetQueryPool(dev, pool, q, chunk);
+            done += chunk;
+        }
+        if (n) r.tail.fetch_add(n, std::memory_order_release);
+        r.total += sum;
+        zero(r.total);
+    });
+}
+
 void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     {
@@ -3057,12 +3175,15 @@ bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, ps && pso.set ? 2 : 1, sets, 0, nullptr);
     if (!vbufs.empty()) vkCmdBindVertexBuffers(cmd, 0, (uint32_t)vbufs.size(), vbufs.data(), voffs.data());
     if (g_occ_cur >= 0) vkCmdBeginQuery(cmd, g_occ, (uint32_t)g_occ_cur, 0);
+    const int32_t oc_q = g_occ_cur >= 0 ? -1 : OcclTake(regs[0xA001]);
+    if (oc_q >= 0) vkCmdBeginQuery(cmd, g_oc.pool, (uint32_t)oc_q, g_oc.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     if (direct_index) {
         vkCmdBindIndexBuffer(cmd, ibuf.buf, ibuf.off, itype);
         vkCmdDrawIndexed(cmd, draw_count, args.num_instances, 0, (int32_t)voff, ioff);
     } else {
         vkCmdDraw(cmd, draw_count, args.num_instances, voff, ioff);
     }
+    if (oc_q >= 0) vkCmdEndQuery(cmd, g_oc.pool, (uint32_t)oc_q);
     g_occ_last = -1;
     if (g_occ_cur >= 0) {
         vkCmdEndQuery(cmd, g_occ, (uint32_t)g_occ_cur);
@@ -3708,6 +3829,9 @@ void PrintDrawStats() {
         if (g_prof.calls[i])
             DLOG("  draw time, %s: %.1f ms total over %llu calls (%.1f us each), %.1f MB\n", kProfName[i], g_prof.ns[i] / 1e6,
                  (unsigned long long)g_prof.calls[i], g_prof.ns[i] / 1e3 / g_prof.calls[i], g_prof.bytes[i] / 1048576.0);
+    DLOG("  occlusion queries: %llu ZPASS_DONE events, %llu draws counted, %llu not counted (ring full), %zu open, running count %llu\n",
+         (unsigned long long)g_oc.events, (unsigned long long)g_oc.counted_draws, (unsigned long long)g_oc.dropped_draws, g_oc.open.size(),
+         (unsigned long long)g_oc.total);
     for (auto& kv : D.target_draws) DLOG("  draws into target 0x%llx: %llu\n", (unsigned long long)kv.first, (unsigned long long)kv.second);
 }
 

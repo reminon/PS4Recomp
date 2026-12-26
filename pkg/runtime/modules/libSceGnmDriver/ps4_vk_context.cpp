@@ -109,6 +109,7 @@ bool Create() {
     f2.features.robustBufferAccess = VK_FALSE;
     f12.timelineSemaphore = VK_TRUE;
     c.features = f2.features;
+    c.host_query_reset = f12.hostQueryReset == VK_TRUE;
     std::vector<const char*> dev_exts;
 #if defined(__ANDROID__)
     dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
