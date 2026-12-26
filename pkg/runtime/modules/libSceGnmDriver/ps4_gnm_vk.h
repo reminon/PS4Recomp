@@ -30,6 +30,7 @@ void OnBeforeSubmit(VkCommandBuffer cmd);
 
 // ps4_gnm_vk_draw.cpp
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args);
+uint32_t DmaDecodedTargets(uint64_t src, uint64_t dst, uint64_t n);
 void ZpassDoneImpl(GuestContext* ctx, uint64_t addr, uint32_t backends);
 void DescribeDispatch(GuestContext* ctx, const uint32_t* regs);
 void NoteGuestFill(uint64_t addr, uint64_t size, uint32_t word0 = 0, uint32_t word1 = 0);

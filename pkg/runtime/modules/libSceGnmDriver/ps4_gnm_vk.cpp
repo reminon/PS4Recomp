@@ -525,6 +525,7 @@ bool GpuDma(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, bool
         memmove(d, sp, n);
     }
     if (!dst_gds) NotifyGuestWrite(dst, n, false, 0, true);
+    if (!dst_gds && !src_gds) vkr::DmaDecodedTargets(src, dst, n);
     return true;
 }
 

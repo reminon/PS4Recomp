@@ -2719,6 +2719,55 @@ void ZpassDoneImpl(GuestContext* ctx, uint64_t addr, uint32_t backends) {
     });
 }
 
+// A CP DMA_DATA copy of guest memory from `src` to `dst`, n bytes, has been done on the CPU. What a compute shader decoded
+// into storage images under the source range exists only on the GPU, so the copy moved nothing of it: the images are copied
+// on the GPU to the matching addresses under the destination (a game that grows a streamed texture copies the mips it
+// already has into the new allocation this way). Returns the number of images copied.
+uint32_t DmaDecodedTargets(uint64_t src, uint64_t dst, uint64_t n) {
+    static uint64_t calls = 0, hits = 0, images = 0;
+    ++calls;
+    if (!D.ok || !D.vk || g_decoded.empty() || src == dst) return 0;
+    std::vector<Target*> srcs;
+    for (auto it = g_decoded.lower_bound(src); it != g_decoded.end() && it->first < src + n; ++it) {
+        Target* t = it->second;
+        if (!t->gpu_wrote || !t->storage || t->depth || t->volume || t->layers != 1 || t->samples != 1) continue;
+        const uint64_t bytes = (uint64_t)StorageTexelBytes(t->fmt) * t->w * t->h;
+        if (!bytes || t->addr + bytes > src + n) continue;
+        srcs.push_back(t);
+    }
+    if (srcs.empty()) return 0;
+    ++hits;
+    uint32_t done = 0;
+    for (Target* t : srcs) {
+        const uint64_t na = dst + (t->addr - src);
+        Target* d = GetTarget(D.colors, na, t->fmt, t->w, t->h, false, 1, true, 1, false);
+        if (!d || d == t) continue;
+        VkCommandBuffer cmd = Cmd();
+        if (!cmd) continue;
+        EndPass(cmd, 14);
+        Barrier(cmd);
+        VkImageCopy c{};
+        c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.extent = {t->w, t->h, 1};
+        vkCmdCopyImage(cmd, t->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        Barrier(cmd);
+        d->gpu_wrote = true;
+        d->last_use = D.tick;
+        g_decoded[d->addr] = d;
+        g_decoded_max_bytes = std::max<uint64_t>(g_decoded_max_bytes, 16ull * d->w * d->h);
+        d->write_epoch = ++D.storage_epoch;
+        ++done;
+        ++images;
+    }
+    static int logged;
+    if (logged++ < 20)
+        DLOG("DMA copy of 0x%llx..+%llu to 0x%llx moved %u GPU-decoded images (%llu copies with decoded images of %llu DMA copies, %llu images in all)\n",
+             (unsigned long long)src, (unsigned long long)n, (unsigned long long)dst, done, (unsigned long long)hits, (unsigned long long)calls,
+             (unsigned long long)images);
+    return done;
+}
+
 void TraceDraw(Target* t, Target* depth, uint64_t n, const char* info);
 bool DrawImpl(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     {
