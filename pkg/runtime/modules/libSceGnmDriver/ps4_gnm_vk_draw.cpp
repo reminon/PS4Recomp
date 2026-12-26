@@ -1077,7 +1077,7 @@ VkImageView SampledView(const gcn_image_binding& b, const uint32_t tsharp[8], bo
     g_sv = SvInfo{};
     g_sv.why = "dummy: T# not decodable or address 0";
     VkImageView v = SampledViewImpl(b, tsharp, uses_target, which);
-    if (g_trace_bind)
+    if (g_trace_bind || g_const_target)
         DLOG("  bind image %d: 0x%llx %ux%u type %u tile %u fmt %d -> %s\n", (int)b.spirv_binding, (unsigned long long)g_sv.addr, g_sv.w, g_sv.h,
              g_sv.type, g_sv.tile, g_sv.vkfmt, g_sv.why);
     return v;
@@ -3477,7 +3477,8 @@ void LogSmallTargets() {
         Target* t = kv.second.get();
         if (!t || t->samples != 1 || t->layers != 1 || t->volume) continue;
         const bool half4 = t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT, rg11 = t->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-        if (!(half4 && (t->w <= 256 || t->w == 960)) && !(rg11 && t->w >= 960)) continue;
+        const bool u8 = (t->fmt == VK_FORMAT_B8G8R8A8_UNORM || t->fmt == VK_FORMAT_R8G8B8A8_UNORM) && t->w >= 1920;
+        if (!(half4 && (t->w <= 256 || t->w == 960)) && !(rg11 && t->w >= 960) && !u8) continue;
         const uint32_t bpp = half4 ? 8 : 4;
         const VkDeviceSize bytes = (VkDeviceSize)t->w * t->h * bpp;
         if (g_readback.size < bytes) {
@@ -3508,6 +3509,9 @@ void LogSmallTargets() {
                 if (half4) {
                     const uint16_t* h = (const uint16_t*)g_readback.map + px * 4;
                     for (int c = 0; c < 4; ++c) v[c] = HalfToFloat(h[c]);
+                } else if (u8) {
+                    const uint8_t* b = g_readback.map + px * 4;
+                    for (int c = 0; c < 4; ++c) v[c] = b[c] / 255.0f;
                 } else {
                     uint32_t w;
                     memcpy(&w, g_readback.map + px * 4, 4);
