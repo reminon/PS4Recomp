@@ -79,5 +79,8 @@ target_include_directories(shadgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../pkg/
     ${GCN_DIR}/externals/fmt/include ${D}/VulkanMemoryAllocator/include ${D}/Vulkan-Headers/include
     ${D}/robin-map/include ${D}/magic_enum/include ${D}/xxHash ${D}/miniz ${D}/abseil-cpp ${D}/stb ${D}/half/include)
 target_compile_definitions(shadgpu PUBLIC BOOST_ASIO_STANDALONE)
+# The translator's compat shim defines Common::FS::GetUserPath with a different return type; the
+# library's own is renamed so the two do not collide at link time.
+target_compile_definitions(shadgpu PRIVATE GetUserPath=ShadgpuGetUserPath)
 # std::jthread and std::stop_token are experimental in the NDK's libc++.
 target_compile_options(shadgpu PRIVATE -fexperimental-library -Wno-deprecated-declarations -Wno-missing-field-initializers)
