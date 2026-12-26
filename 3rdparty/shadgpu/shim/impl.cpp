@@ -1,5 +1,6 @@
 // Implementations behind the shim headers, bridged to the PS4Recomp runtime.
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -247,8 +248,16 @@ std::string GetUserPathString(PathType type) {
 namespace VideoCore {
 void StartCapture() {}
 void EndCapture() {}
+namespace {
+std::atomic<u32> g_game_only_requests{0};
+}
+void RequestScreenshot(ScreenshotRequest request) {
+    if (request == ScreenshotRequest::GameOnly) {
+        g_game_only_requests.fetch_add(1, std::memory_order_relaxed);
+    }
+}
 u32 ConsumeGameOnlyScreenshotRequests() {
-    return 0;
+    return g_game_only_requests.exchange(0, std::memory_order_acq_rel);
 }
 u32 ConsumeWithOverlaysScreenshotRequests() {
     return 0;
