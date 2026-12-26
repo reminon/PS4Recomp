@@ -56,7 +56,7 @@ add_custom_target(shadgpu_host_shaders DEPENDS ${SHADER_HEADERS})
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS src/video_core/*.cpp)
 list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
 file(GLOB COMMON CONFIGURE_DEPENDS src/common/*.cpp)
-list(FILTER COMMON EXCLUDE REGEX "(assert|decoder|path_util|thread|discord_rpc_handler|key_manager|memory_patcher|ntapi|stb)\\.cpp$")
+list(FILTER COMMON EXCLUDE REGEX "(assert|decoder|path_util|thread|discord_rpc_handler|key_manager|memory_patcher|ntapi)\\.cpp$")
 file(GLOB SHIM CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp shim/*/*/*.cpp)
 add_library(shadgpu STATIC ${VIDEO_CORE} ${COMMON} ${SHIM}
     src/common/logging/classes.cpp
