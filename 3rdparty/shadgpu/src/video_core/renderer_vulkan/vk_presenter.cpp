@@ -773,14 +773,15 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             .pImageMemoryBarriers = &to_general,
         });
     } else {
-    image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
-                                 fsr_settings, frame->is_hdr);
+    const vk::Rect2D game_rect = GameRectInFrame(frame->width, frame->height);
+    image_view = fsr_pass.Render(cmdbuf, image_view, image_size, game_rect.extent, fsr_settings,
+                                 frame->is_hdr);
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
+    pp_pass.Render(cmdbuf, image_view, image_size, *frame, game_rect, pp_settings);
     }
 
     DebugState.game_resolution = {image_size.width, image_size.height};
@@ -995,11 +996,26 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             const vk::ImageSubresourceRange color_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
             cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
                                    color_range);
-            const auto blit = MakeImageBlitFit(frame->width, frame->height, extent.width,
-                                               extent.height);
-            if (!present_test)
-            cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                             vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+            if (!present_test) {
+                if (frame->width == extent.width && frame->height == extent.height) {
+                    // The frame already has the swapchain's size and is letterboxed by the post
+                    // process pass: a plain copy. ps4recomp: Turnip corrupts the scaled blit
+                    // into an Android swapchain image (horizontal lines).
+                    const vk::ImageCopy copy{
+                        .srcSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                        .dstSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                        .extent{extent.width, extent.height, 1},
+                    };
+                    cmdbuf.copyImage(frame->image, vk::ImageLayout::eTransferSrcOptimal,
+                                     swapchain_image, vk::ImageLayout::eTransferDstOptimal, copy);
+                } else {
+                    const auto blit = MakeImageBlitFit(frame->width, frame->height, extent.width,
+                                                       extent.height);
+                    cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal,
+                                     swapchain_image, vk::ImageLayout::eTransferDstOptimal, blit,
+                                     vk::Filter::eLinear);
+                }
+            }
         }
 
         if (capture_with_overlays_count > 0) {
@@ -1138,15 +1154,23 @@ Frame* Presenter::GetRenderFrame() {
 }
 
 void Presenter::SetExpectedGameSize(s32 width, s32 height) {
-    const float ratio = (float)width / (float)height;
-
+    // The frame covers the whole swapchain; the post process pass letterboxes the game in it.
     expected_frame_height = height;
     expected_frame_width = width;
+}
+
+vk::Rect2D Presenter::GameRectInFrame(u32 frame_width, u32 frame_height) const {
+    const float ratio = static_cast<float>(frame_width) / static_cast<float>(frame_height);
+    u32 w = frame_width;
+    u32 h = frame_height;
     if (ratio > expected_ratio) {
-        expected_frame_width = static_cast<s32>(height * expected_ratio);
+        w = static_cast<u32>(frame_height * expected_ratio);
     } else {
-        expected_frame_height = static_cast<s32>(width / expected_ratio);
+        h = static_cast<u32>(frame_width / expected_ratio);
     }
+    return vk::Rect2D{.offset{static_cast<s32>((frame_width - w) / 2),
+                              static_cast<s32>((frame_height - h) / 2)},
+                      .extent{w, h}};
 }
 
 } // namespace Vulkan

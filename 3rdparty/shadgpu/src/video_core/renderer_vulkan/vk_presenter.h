@@ -105,6 +105,7 @@ private:
     void RecreateFrame(Frame* frame, u32 width, u32 height);
 
     void SetExpectedGameSize(s32 width, s32 height);
+    [[nodiscard]] vk::Rect2D GameRectInFrame(u32 frame_width, u32 frame_height) const;
 
 private:
     float expected_ratio{1920.0 / 1080.0f};
