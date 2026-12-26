@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include "video_core/renderdoc.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -321,6 +322,9 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         // ps4recomp: flip diagnostics, the first flips and then one in 300.
         static std::atomic<u64> flips{0};
         const u64 n = flips++;
+        if (n % 120 == 60 && n < 3000) {
+            VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
+        }
         if (n < 8 || n % 300 == 0) {
             if (index == -1) {
                 LOG_WARNING(Lib_VideoOut, "flip #{}: blank frame", n);

@@ -412,6 +412,26 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
         return;
     }
 
+    {
+        // ps4recomp: frame statistics, to tell a dark frame from a lost one.
+        u64 sum[3]{};
+        u32 maxv = 0;
+        u64 lit = 0;
+        const u64 px = static_cast<u64>(readback.width) * readback.height;
+        for (u64 i = 0; i < px; ++i) {
+            const u8* c = &rgba[i * 4];
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+            const u32 m = std::max({c[0], c[1], c[2]});
+            maxv = std::max<u32>(maxv, m);
+            lit += m > 16;
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "frame {}x{} mean rgb=({}, {}, {}) max={} pixels>16: {}%", readback.width,
+                    readback.height, px ? sum[0] / px : 0, px ? sum[1] / px : 0,
+                    px ? sum[2] / px : 0, maxv, px ? lit * 100 / px : 0);
+    }
     const auto& primary_path = readback.paths.front();
     if (!WritePng(primary_path, rgba, readback.width, readback.height)) {
         LOG_ERROR(Render_Vulkan, "Failed saving screenshot to {}", primary_path.string());
