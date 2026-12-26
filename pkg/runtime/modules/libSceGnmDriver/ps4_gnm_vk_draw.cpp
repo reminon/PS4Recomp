@@ -1095,11 +1095,19 @@ uint32_t StorageTexelBytes(VkFormat f) {
 
 // The GPU-written storage images under [addr, addr + bytes): a texture made over them depends on what they hold, which the
 // guest memory does not (the shader's stores never reach it), so their write epochs go into the texture's identity.
+// The storage targets a compute shader wrote, by address (an index: a game decodes thousands of textures this way, and every
+// texture asks which of those targets lie over its memory).
+std::map<uint64_t, Target*> g_decoded;
+uint64_t g_decoded_max_bytes = 0;
+
 uint64_t DecodedEpoch(uint64_t addr, uint64_t bytes) {
     uint64_t ep = 0;
-    for (auto& kv : D.colors) {
-        const Target* t = kv.second.get();
-        if (t->gpu_wrote && t->addr < addr + bytes && t->addr + 16ull * t->w * t->h > addr) ep += t->write_epoch * 0x9E3779B97F4A7C15ull + 1;
+    auto it = g_decoded.lower_bound(addr + bytes);
+    while (it != g_decoded.begin()) {
+        --it;
+        const Target* t = it->second;
+        if (t->addr + g_decoded_max_bytes <= addr) break;
+        if (t->gpu_wrote && t->addr + 16ull * t->w * t->h > addr) ep += t->write_epoch * 0x9E3779B97F4A7C15ull + 1;
     }
     return ep;
 }
@@ -1555,6 +1563,7 @@ Target* GetTarget(std::unordered_map<uint64_t, std::unique_ptr<Target>>& map, ui
     const bool twin_ok = slot && slot->mutable_fmt && !depth && UnormTwin(slot->fmt) == UnormTwin(fmt);
     if (slot && ((slot->fmt != fmt && !twin_ok) || slot->w != w || slot->h != h || slot->samples != samples || (storage && !slot->storage) || slot->layers != layers || slot->volume != volume)) {
         Target* old = slot.release();
+        if (auto di = g_decoded.find(old->addr); di != g_decoded.end() && di->second == old) g_decoded.erase(di);
         if (D.pass_open) EndPass(Cmd(), 4);
         for (auto& c : D.pass_colors) if (c == old) c = nullptr;
         if (D.pass_depth == old) D.pass_depth = nullptr;
@@ -2133,6 +2142,8 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
             }
             t->last_use = D.tick;
             t->gpu_wrote = true;
+            g_decoded[t->addr] = t;
+            g_decoded_max_bytes = std::max<uint64_t>(g_decoded_max_bytes, 16ull * t->w * t->h);
             t->write_epoch = ++D.storage_epoch;
             VkImageView sv = t->view;
             if (t->layers > 1 && !t->volume) {
