@@ -21,6 +21,11 @@ struct GuestMemory {
 
 GuestMemory& CurrentGuestMemory();
 
+// Process-wide reader used on threads that installed no scope of their own (the shadgpu video
+// core's Liverpool thread). Reads through it are never cached by GuestCode.
+void SetDefaultGuestMemory(Shader::SrtReadFn read, void* ctx);
+bool IsDefaultGuestMemory(const GuestMemory& gm);
+
 // RAII scope installing a reader for the current thread.
 struct GuestMemoryScope {
     GuestMemory prev;

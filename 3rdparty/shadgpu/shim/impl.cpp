@@ -15,6 +15,7 @@
 
 #include "shadgpu_host.h"
 #include "common/elf_info.h"
+#include "compat/guest_memory.h"
 #include "common/path_util.h"
 #include "common/thread.h"
 #include "core/libraries/kernel/equeue.h"
@@ -27,6 +28,22 @@
 #include "video_core/renderdoc.h"
 
 static ShadgpuHost g_host{};
+namespace {
+bool ReadGuestMemory(void*, u64 addr, void* dst, u64 size) {
+    if (addr == 0 || addr >= g_host.mem_size || size > g_host.mem_size - addr) {
+        return false;
+    }
+    std::memcpy(dst, g_host.mem_base + addr, size);
+    return true;
+}
+} // namespace
+
+void ShadgpuInstallGuestReader() {
+    if (g_host.mem_base) {
+        GcnShim::SetDefaultGuestMemory(&ReadGuestMemory, nullptr);
+    }
+}
+
 void* ShadgpuCustomVkLoader() {
     return g_host.vk_get_instance_proc_addr;
 }
@@ -289,6 +306,7 @@ public:
 
 extern "C" void shadgpu_init(void) {
     Core::Emulator::SetTitle(g_host);
+    ShadgpuInstallGuestReader();
     // The log back end and the assertion hooks are the translator's (compat/shim.cpp): lines go to
     // stderr. PS4_GPU_LOG picks the level (trace, debug, info, warning, error; default warning).
     Common::Log::Level level = Common::Log::Level::Warning;

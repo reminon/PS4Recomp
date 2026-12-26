@@ -558,3 +558,9 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Rationale**: With `GCN_BUILD_MSL=OFF` (7.1) the library compiled, but `gcn_compile` and `gcn_spirv_to_msl` still called `GcnMsl::Convert` and `GcnMsl::ScanSpirv`, which are defined only with SPIRV-Cross, so linking the android-arm64 runtime failed with undefined symbols.
 - **Change**: The MSL conversion in `gcn_compile` and the body of `gcn_spirv_to_msl` are compiled only with `GCN_HAVE_MSL`. Without it, `GCN_COMPILE_EMIT_MSL` makes `gcn_compile` return `GCN_ERR_MSL` with a message, and `gcn_spirv_to_msl` returns null with the same message. A compile without that flag is unchanged.
 - **Test**: the android-arm64 runtime links (see the build log of the HM1 APK).
+
+## Default guest reader (shadgpu)
+
+`compat/guest_memory.h` / `compat/shim.cpp`: `SetDefaultGuestMemory` installs a process-wide guest
+reader used by threads that have no `GuestMemoryScope` (the shadgpu video core's Liverpool thread).
+`GuestCode` does not cache reads made through it, because nothing clears the cache on such a thread.

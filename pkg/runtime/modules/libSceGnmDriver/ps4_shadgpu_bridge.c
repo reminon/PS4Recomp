@@ -224,6 +224,8 @@ static void start_once(void) {
     host.app_ver = app_ver;
     host.sdk_ver = ps4_compiled_sdk_version(g_ctx);
     host.vk_get_instance_proc_addr = load_custom_vulkan();
+    host.mem_base = (const uint8_t *)g_ctx->mem_base;
+    host.mem_size = g_ctx->mem_size;
     host.protect = host_protect;
     host.usable_regions = host_usable_regions;
     host.equeue_exists = host_equeue_exists;

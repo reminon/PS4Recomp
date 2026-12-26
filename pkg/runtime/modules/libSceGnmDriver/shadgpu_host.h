@@ -29,6 +29,9 @@ typedef struct ShadgpuHost {
     uint32_t psf_attributes; // ATTRIBUTE
     // vkGetInstanceProcAddr of a custom Vulkan driver, or null for the system one.
     void* vk_get_instance_proc_addr;
+    // The guest memory: guest address A is at mem_base + A, for A below mem_size.
+    const uint8_t* mem_base;
+    uint64_t mem_size;
 } ShadgpuHost;
 
 void shadgpu_set_host(const ShadgpuHost* host);

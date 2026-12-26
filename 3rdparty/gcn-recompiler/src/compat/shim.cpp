@@ -120,8 +120,23 @@ bool DumpShadersEnabled() {
     return g_dump_enabled.load(std::memory_order_relaxed);
 }
 
+namespace {
+GuestMemory g_default_guest_memory;
+}
+
+void SetDefaultGuestMemory(Shader::SrtReadFn read, void* ctx) {
+    g_default_guest_memory = {read, ctx};
+}
+
+bool IsDefaultGuestMemory(const GuestMemory& gm) {
+    return gm.read && gm.read == g_default_guest_memory.read && gm.ctx == g_default_guest_memory.ctx;
+}
+
 GuestMemory& CurrentGuestMemory() {
     thread_local GuestMemory gm;
+    if (!gm.read && g_default_guest_memory.read) {
+        return g_default_guest_memory;
+    }
     return gm;
 }
 
@@ -147,6 +162,26 @@ GuestMemoryScope::~GuestMemoryScope() {
 const u32* GuestCode(u64 addr, u32 max_dwords) {
     auto& cache = CodeCache();
     const auto& gm = CurrentGuestMemory();
+    if (IsDefaultGuestMemory(gm)) {
+        // No scope clears the cache on this thread, and guest code can be rewritten: read fresh.
+        // A small ring: a caller may hold the code of a few addresses at once.
+        thread_local std::vector<u32> ring[4];
+        thread_local u32 next = 0;
+        auto& fresh = ring[next++ & 3];
+        fresh.assign(max_dwords, 0);
+        if (!gm.read(gm.ctx, addr, fresh.data(), u64(max_dwords) * 4)) {
+            u32 got = 0;
+            while (got < max_dwords && gm.read(gm.ctx, addr + u64(got) * 4, &fresh[got], 4)) {
+                got++;
+            }
+            if (got == 0) {
+                return nullptr;
+            }
+            fresh.resize(got);
+        }
+        fresh.insert(fresh.end(), 16, 0xBF810000u);
+        return fresh.data();
+    }
     if (auto it = cache.code.find(addr); it != cache.code.end()) {
         return it->second.data();
     }
