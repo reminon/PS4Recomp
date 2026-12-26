@@ -1099,6 +1099,7 @@ uint32_t StorageTexelBytes(VkFormat f) {
 // texture asks which of those targets lie over its memory).
 std::map<uint64_t, Target*> g_decoded;
 uint64_t g_decoded_max_bytes = 0;
+uint64_t g_zero_textures = 0;
 
 uint64_t DecodedEpoch(uint64_t addr, uint64_t bytes) {
     uint64_t ep = 0;
@@ -1408,6 +1409,22 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
             r.imageSubresource = {asp & ~VK_IMAGE_ASPECT_STENCIL_BIT, m, 0, arr};
             r.imageExtent = {std::max(1u, img.width >> m), std::max(1u, img.height >> m), d3 ? std::max(1u, img.depth >> m) : 1};
             regions.push_back(r);
+        }
+        {
+            // a texture made from guest memory that holds nothing yet (and no GPU-decoded level): black until the game fills it
+            bool any_dec = false;
+            for (Target* d : dec_src) any_dec = any_dec || d;
+            bool zero = !any_dec;
+            for (size_t i = 0; zero && i + 8 <= lin.size(); i += 8) {
+                uint64_t w;
+                memcpy(&w, lin.data() + i, 8);
+                zero = w == 0;
+            }
+            if (zero) {
+                if (++g_zero_textures <= 24)
+                    DLOG("texture 0x%llx %ux%u fmt %d made from guest memory that is all zero\n", (unsigned long long)img.address, img.width,
+                         img.height, (int)fmt);
+            }
         }
         if (!regions.empty())
             vkCmdCopyBufferToImage(cmd, st.buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(), regions.data());
@@ -3342,6 +3359,7 @@ void LogSmallTargets() {
         DLOG("  small target 0x%llx %ux%u: mean %.4f %.4f %.4f %.4f, %llu NaN, %llu Inf\n", (unsigned long long)kv.first, t->w, t->h,
              sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, (unsigned long long)nan, (unsigned long long)inf);
     }
+    DLOG("  textures made from guest memory that was all zero so far: %llu\n", (unsigned long long)g_zero_textures);
     DLOG("  device memory for images and buffers allocated so far: %.1f MB, %llu allocations failed; %zu colour targets, %zu depth targets, %zu textures\n",
          g_alloc_bytes / 1048576.0, (unsigned long long)g_alloc_failed, D.colors.size(), D.depths.size(), D.texes.size());
 }
