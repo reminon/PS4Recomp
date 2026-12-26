@@ -564,3 +564,10 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 `compat/guest_memory.h` / `compat/shim.cpp`: `SetDefaultGuestMemory` installs a process-wide guest
 reader used by threads that have no `GuestMemoryScope` (the shadgpu video core's Liverpool thread).
 `GuestCode` does not cache reads made through it, because nothing clears the cache on such a thread.
+
+## Runtime texel offsets on image sample instructions (Dec 26)
+
+`backend/spirv/emit_spirv_image.cpp`: `ApplyRuntimeImageOffset`. Vulkan accepts only constant offsets
+on `OpImageSample*`, so the upstream code dropped register-provided offsets with a warning. Games
+use them for shadow map PCF taps, so every tap read the same texel. For 2D and 2D array images the
+offset is now added to the coordinates as `offset / textureSize(lod 0)`.

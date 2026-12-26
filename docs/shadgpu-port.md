@@ -89,3 +89,7 @@ path were added next to the `read`/`pread` ones.
 `TextureCache::ExpandImage` no longer copies the old image into the new one when the old image is
 still dirty: the new image was just filled from guest memory, and a never-refreshed old image holds
 uninitialised memory.
+
+Image sample instructions with a runtime (register) texel offset are no longer dropped; see
+`docs/gcn-recompiler-custom-patches.md`. P.T. logged `Runtime offset provided to unsupported image
+sample instruction` once per run.

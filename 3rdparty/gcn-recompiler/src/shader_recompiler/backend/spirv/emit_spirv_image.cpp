@@ -60,6 +60,50 @@ static Id PadImageOperand(EmitContext& ctx, Id operand, AmdGpu::ImageType image_
     return operand;
 }
 
+static bool IsConstImageOffset(const IR::Value& offset) {
+    if (offset.IsEmpty() || offset.IsImmediate()) {
+        return true;
+    }
+    IR::Inst* const inst{offset.Inst()};
+    if (!inst->AreAllArgsImmediates()) {
+        return false;
+    }
+    const auto op = inst->GetOpcode();
+    return op == IR::Opcode::CompositeConstructU32x2 || op == IR::Opcode::CompositeConstructU32x3;
+}
+
+// PS4Recomp: Vulkan only accepts constant texel offsets on sample instructions, but GCN samples
+// (shadow map PCF taps in particular) take them from registers. Without this the offset is
+// dropped and every tap reads the same texel, which turns soft shadows into hard black ones. The
+// offset is applied to the 2D coordinates instead: texels / texture size. The offset operand is
+// cleared when it was handled so the generic path does not warn.
+static Id ApplyRuntimeImageOffset(EmitContext& ctx, AmdGpu::ImageType image_type, Id image,
+                                  Id coords, IR::Value& offset) {
+    if (IsConstImageOffset(offset)) {
+        return coords;
+    }
+    if (image_type != AmdGpu::ImageType::Color2D && image_type != AmdGpu::ImageType::Color2DArray) {
+        return coords;
+    }
+    const bool is_array = image_type == AmdGpu::ImageType::Color2DArray;
+    const Id texels = ctx.OpConvertSToF(ctx.F32[2], ctx.OpBitcast(ctx.S32[2], ctx.Def(offset)));
+    const Id size_type = is_array ? ctx.S32[3] : ctx.S32[2];
+    Id size = ctx.OpImageQuerySizeLod(size_type, image, ctx.ConstS32(0));
+    if (is_array) {
+        size = ctx.OpVectorShuffle(ctx.S32[2], size, size, 0U, 1U);
+    }
+    const Id delta = ctx.OpFDiv(ctx.F32[2], texels, ctx.OpConvertSToF(ctx.F32[2], size));
+    offset = IR::Value{};
+    if (!is_array) {
+        return ctx.OpFAdd(ctx.F32[2], coords, delta);
+    }
+    const Id xy = ctx.OpVectorShuffle(ctx.F32[2], coords, coords, 0U, 1U);
+    const Id layer = ctx.OpCompositeExtract(ctx.F32[1], coords, 2U);
+    const Id moved = ctx.OpFAdd(ctx.F32[2], xy, delta);
+    return ctx.OpCompositeConstruct(ctx.F32[3], ctx.OpCompositeExtract(ctx.F32[1], moved, 0U),
+                                    ctx.OpCompositeExtract(ctx.F32[1], moved, 1U), layer);
+}
+
 struct ImageOperands {
     void Add(spv::ImageOperandsMask new_mask, Id value) {
         if (!Sirit::ValidId(value)) {
@@ -151,10 +195,13 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-    const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+    IR::Value sample_offset = offset;
+    const Id fixed_coords = ApplyRuntimeImageOffset(
+        ctx, texture.view_type, image,
+        FixImageCoords<true>(ctx, coords, texture.view_type), sample_offset);
     ImageOperands operands;
     operands.Add(spv::ImageOperandsMask::Bias, bias);
-    operands.AddOffset(ctx, texture.view_type, offset);
+    operands.AddOffset(ctx, texture.view_type, sample_offset);
     const Id sample = ctx.OpImageSampleImplicitLod(result_type, sampled_image, fixed_coords,
                                                    operands.mask, operands.operands);
     return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
@@ -168,10 +215,13 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
         const Id result_type = texture.data_types->Get(4);
         const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
         const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-        const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+        IR::Value sample_offset = offset;
+        const Id fixed_coords = ApplyRuntimeImageOffset(
+            ctx, texture.view_type, image,
+            FixImageCoords<true>(ctx, coords, texture.view_type), sample_offset);
         ImageOperands operands;
         operands.Add(spv::ImageOperandsMask::Lod, lod);
-        operands.AddOffset(ctx, texture.view_type, offset);
+        operands.AddOffset(ctx, texture.view_type, sample_offset);
         const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image, fixed_coords,
                                                        operands.mask, operands.operands);
         return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
@@ -185,10 +235,13 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
     const Id result_type = texture.data_types->Get(1);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-    const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+    IR::Value sample_offset = offset;
+    const Id fixed_coords = ApplyRuntimeImageOffset(
+        ctx, texture.view_type, image,
+        FixImageCoords<true>(ctx, coords, texture.view_type), sample_offset);
     ImageOperands operands;
     operands.Add(spv::ImageOperandsMask::Bias, bias);
-    operands.AddOffset(ctx, texture.view_type, offset);
+    operands.AddOffset(ctx, texture.view_type, sample_offset);
     const Id sample = ctx.OpImageSampleDrefImplicitLod(result_type, sampled_image, fixed_coords,
                                                        dref, operands.mask, operands.operands);
     const Id sample_typed = texture.is_integer ? ctx.OpBitcast(ctx.F32[1], sample) : sample;
@@ -204,10 +257,13 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
         const Id result_type = texture.data_types->Get(1);
         const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
         const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-        const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+        IR::Value sample_offset = offset;
+        const Id fixed_coords = ApplyRuntimeImageOffset(
+            ctx, texture.view_type, image,
+            FixImageCoords<true>(ctx, coords, texture.view_type), sample_offset);
         ImageOperands operands;
         operands.Add(spv::ImageOperandsMask::Lod, lod);
-        operands.AddOffset(ctx, texture.view_type, offset);
+        operands.AddOffset(ctx, texture.view_type, sample_offset);
         const Id sample = ctx.OpImageSampleDrefExplicitLod(result_type, sampled_image, fixed_coords,
                                                            dref, operands.mask, operands.operands);
         const Id sample_typed = texture.is_integer ? ctx.OpBitcast(ctx.F32[1], sample) : sample;
@@ -307,10 +363,13 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-    const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+    IR::Value sample_offset = offset;
+    const Id fixed_coords = ApplyRuntimeImageOffset(
+        ctx, texture.view_type, image,
+        FixImageCoords<true>(ctx, coords, texture.view_type), sample_offset);
     ImageOperands operands;
     operands.AddDerivatives(ctx, texture.view_type, derivatives_dx, derivatives_dy);
-    operands.AddOffset(ctx, texture.view_type, offset);
+    operands.AddOffset(ctx, texture.view_type, sample_offset);
     const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image, fixed_coords,
                                                    operands.mask, operands.operands);
     return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
