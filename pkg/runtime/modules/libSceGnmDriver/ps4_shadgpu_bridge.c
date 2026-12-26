@@ -3,6 +3,9 @@
 // Runtime side of the shadgpu bridge (see ps4_shadgpu.h and 3rdparty/shadgpu/bridge). The library
 // is optional: its entry points are weak, so a build without it links and ps4_shadgpu_active()
 // is 0.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "ps4_shadgpu.h"
 
 #if defined(__ANDROID__)
@@ -13,7 +16,13 @@
 #include "recomp_runtime.h"
 #include "ps4_android_host.h"
 
+#include <android/native_activity.h>
 #include <android/native_window.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +78,114 @@ static int host_equeue_trigger_event(int32_t eq, uint64_t ident, int16_t filter,
     return ps4_equeue_trigger_event(eq, ident, filter, data);
 }
 
+// ---- Custom Vulkan driver (a Turnip build), loaded with libadrenotools. The sparse buffers the video
+// core needs are missing from the system Adreno driver. Put the driver's .so (and its meta.json, if
+// it came with one) in /sdcard/PS4Recomp/driver/. Without it the system driver is used.
+extern void *adrenotools_open_libvulkan(int dlopen_mode, int feature_flags, const char *tmp_lib_dir,
+                                        const char *hook_lib_dir, const char *custom_driver_dir,
+                                        const char *custom_driver_name, const char *file_redirect_dir,
+                                        void **user_mapping_handle) __attribute__((weak));
+#define ADRENOTOOLS_DRIVER_CUSTOM_FLAG 1
+#define DRIVER_SRC_DIR "/storage/emulated/0/PS4Recomp/driver"
+
+static int copy_file_if_changed(const char *from, const char *to) {
+    struct stat a, b;
+    if (stat(from, &a) != 0) return -1;
+    if (stat(to, &b) == 0 && a.st_size == b.st_size && b.st_mtime >= a.st_mtime) return 0;
+    int in = open(from, O_RDONLY);
+    if (in < 0) return -1;
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    char buf[1 << 16];
+    ssize_t n;
+    int rc = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        if (write(out, buf, (size_t)n) != n) {
+            rc = -1;
+            break;
+        }
+    }
+    if (n < 0) rc = -1;
+    close(in);
+    close(out);
+    return rc;
+}
+
+static void start_once_marker(void) {}
+
+static void *load_custom_vulkan(void) {
+    if (!adrenotools_open_libvulkan) return NULL;
+    DIR *d = opendir(DRIVER_SRC_DIR);
+    if (!d) return NULL;
+    char name[256] = "";
+    // meta.json of an AdrenoTools driver package names the library.
+    char meta[512];
+    snprintf(meta, sizeof(meta), "%s/meta.json", DRIVER_SRC_DIR);
+    FILE *f = fopen(meta, "r");
+    if (f) {
+        char txt[4096];
+        size_t n = fread(txt, 1, sizeof(txt) - 1, f);
+        fclose(f);
+        txt[n] = 0;
+        const char *p = strstr(txt, "\"libraryName\"");
+        if (p && (p = strchr(p + 13, ':')) && (p = strchr(p, '"'))) {
+            const char *e = strchr(p + 1, '"');
+            if (e && (size_t)(e - p - 1) < sizeof(name)) {
+                memcpy(name, p + 1, (size_t)(e - p - 1));
+                name[e - p - 1] = 0;
+            }
+        }
+    }
+    if (!name[0]) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            size_t l = strlen(e->d_name);
+            if (l > 3 && strcmp(e->d_name + l - 3, ".so") == 0 && l < sizeof(name)) {
+                strcpy(name, e->d_name);
+                break;
+            }
+        }
+    }
+    closedir(d);
+    if (!name[0]) return NULL;
+
+    ANativeActivity *act = ps4_android_activity();
+    if (!act || !act->internalDataPath) return NULL;
+    char dst_dir[512], tmp_dir[512], from[768], to[768];
+    snprintf(dst_dir, sizeof(dst_dir), "%s/driver/", act->internalDataPath);
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp/", act->internalDataPath);
+    char base[512];
+    snprintf(base, sizeof(base), "%s/driver", act->internalDataPath);
+    mkdir(base, 0700);
+    mkdir(tmp_dir, 0700);
+    snprintf(from, sizeof(from), "%s/%s", DRIVER_SRC_DIR, name);
+    snprintf(to, sizeof(to), "%s%s", dst_dir, name);
+    if (copy_file_if_changed(from, to) != 0) {
+        fprintf(stderr, "[shadgpu] custom driver %s: cannot copy it into the app\n", from);
+        return NULL;
+    }
+    // The hook libraries sit next to this library once the APK extracts its native libraries.
+    Dl_info info;
+    char hook_dir[512] = "";
+    if (dladdr((void *)start_once_marker, &info) && info.dli_fname) {
+        snprintf(hook_dir, sizeof(hook_dir), "%s", info.dli_fname);
+        char *slash = strrchr(hook_dir, '/');
+        if (slash) slash[1] = 0;
+    }
+    void *h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM_FLAG, tmp_dir, hook_dir,
+                                         dst_dir, name, NULL, NULL);
+    if (!h) {
+        fprintf(stderr, "[shadgpu] custom driver %s did not load (hook libraries in %s)\n", name, hook_dir);
+        return NULL;
+    }
+    void *gipa = dlsym(h, "vkGetInstanceProcAddr");
+    fprintf(stderr, "[shadgpu] custom Vulkan driver %s %s\n", name, gipa ? "loaded" : "has no vkGetInstanceProcAddr");
+    return gipa;
+}
+
 static void start_once(void) {
     const char *gpu = getenv("PS4_GPU");
     if (!gpu || strcmp(gpu, "shadgpu") != 0) return;
@@ -106,6 +223,7 @@ static void start_once(void) {
     host.title = title;
     host.app_ver = app_ver;
     host.sdk_ver = ps4_compiled_sdk_version(g_ctx);
+    host.vk_get_instance_proc_addr = load_custom_vulkan();
     host.protect = host_protect;
     host.usable_regions = host_usable_regions;
     host.equeue_exists = host_equeue_exists;

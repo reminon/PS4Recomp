@@ -27,6 +27,8 @@ typedef struct ShadgpuHost {
     uint32_t sdk_ver;        // compiled SDK version
     uint32_t system_ver;     // SYSTEM_VER (raw firmware version)
     uint32_t psf_attributes; // ATTRIBUTE
+    // vkGetInstanceProcAddr of a custom Vulkan driver, or null for the system one.
+    void* vk_get_instance_proc_addr;
 } ShadgpuHost;
 
 void shadgpu_set_host(const ShadgpuHost* host);

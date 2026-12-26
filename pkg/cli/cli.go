@@ -840,6 +840,16 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 			}
 			ldflags = append(ldflags, gcnLib)
 			staticLibs = append(staticLibs, gcnLib)
+			// libadrenotools (scripts/build-android-adrenotools.sh) loads a custom Vulkan driver.
+			adrenoDir := filepath.Join(filepath.Dir(filepath.Dir(gcnLib)), "adrenotools")
+			adrenoLib := filepath.Join(adrenoDir, "libadrenotools.a")
+			nsLib := filepath.Join(adrenoDir, "liblinkernsbypass.a")
+			if _, err := os.Stat(adrenoLib); err == nil {
+				if _, err := os.Stat(nsLib); err == nil {
+					ldflags = append(ldflags, "-Wl,-u,adrenotools_open_libvulkan", adrenoLib, nsLib)
+					staticLibs = append(staticLibs, adrenoLib, nsLib)
+				}
+			}
 		}
 	}
 	if tgt.IsMachO() {

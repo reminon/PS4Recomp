@@ -81,6 +81,16 @@ javac -source 8 -target 8 -Xlint:-options -cp "$jar" -d "$work/classes" \
     "$repo"/pkg/runtime/modules/libSceVideoOut/android/ps4recomp/*.java $(find "$work/gen" -name '*.java')
 "$bt/d8" --release --min-api 33 --lib "$jar" --output "$work/dex" $(find "$work/classes" -name '*.class')
 
+# ---- Custom Vulkan driver support (libadrenotools, scripts/build-android-adrenotools.sh). Its hook
+# libraries must sit in the extracted native library directory, so the libraries are extracted then.
+adreno_dir="$repo/3rdparty/adrenotools"
+hook_libs=()
+extract_libs=false
+if [ -f "$adreno_dir/libmain_hook.so" ]; then
+    for l in hook_impl main_hook gsl_alloc_hook file_redirect_hook; do hook_libs+=("$adreno_dir/lib$l.so"); done
+    extract_libs=true
+fi
+
 # ---- Manifest. android.app.lib_name is the library without "lib" and ".so". Each extra executable is an
 # activity of its own, in its own process (:name), with its own library.
 exe_activities=""
@@ -120,7 +130,7 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
     <application
         android:label="$xml_label"
         android:hasCode="true"
-        android:extractNativeLibs="false"
+        android:extractNativeLibs="$extract_libs"
         android:hardwareAccelerated="true"
         android:appCategory="game"
         android:allowBackup="false">
@@ -159,15 +169,19 @@ for ((i = 0; i < ${#exe_names[@]}; i++)); do
     "$strip_tool" --strip-all -o "$work/stripped/libps4_${exe_names[$i]}.so" "${exe_dirs[$i]}/libps4_app.so"
     extra_libs+=("${exe_names[$i]}" "$work/stripped/libps4_${exe_names[$i]}.so")
 done
-python3 -I - "$work/base.apk" "$work/dex/classes.dex" "$lib" "$work/unaligned.apk" ${extra_libs[@]+"${extra_libs[@]}"} <<'PY'
-import sys, zipfile
+python3 -I - "$work/base.apk" "$work/dex/classes.dex" "$lib" "$work/unaligned.apk" "${#hook_libs[@]}" ${hook_libs[@]+"${hook_libs[@]}"} ${extra_libs[@]+"${extra_libs[@]}"} <<'PY'
+import sys, zipfile, os
 base, dex, lib, dst = sys.argv[1:5]
-extra = sys.argv[5:]
+nhook = int(sys.argv[5])
+hooks = sys.argv[6:6 + nhook]
+extra = sys.argv[6 + nhook:]
 with zipfile.ZipFile(base) as src, zipfile.ZipFile(dst, "w") as out:
     for item in src.infolist():
         out.writestr(item, src.read(item.filename))
     out.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
     out.write(lib, "lib/arm64-v8a/libps4_app.so", compress_type=zipfile.ZIP_STORED)
+    for path in hooks:
+        out.write(path, "lib/arm64-v8a/" + os.path.basename(path), compress_type=zipfile.ZIP_STORED)
     for name, path in zip(extra[0::2], extra[1::2]):
         out.write(path, "lib/arm64-v8a/libps4_%s.so" % name, compress_type=zipfile.ZIP_STORED)
 PY

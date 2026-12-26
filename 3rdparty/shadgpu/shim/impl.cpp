@@ -27,6 +27,9 @@
 #include "video_core/renderdoc.h"
 
 static ShadgpuHost g_host{};
+void* ShadgpuCustomVkLoader() {
+    return g_host.vk_get_instance_proc_addr;
+}
 extern "C" void shadgpu_set_host(const ShadgpuHost* host) {
     g_host = *host;
 }
