@@ -20,6 +20,13 @@ typedef struct ShadgpuHost {
     int (*equeue_trigger_event)(int32_t equeue, uint64_t ident, int16_t filter, int64_t data);
     // Directory used for shader and pipeline caches (null-terminated, writable).
     const char* cache_dir;
+    // The running title (from param.sfo and the process parameters). Strings may be empty.
+    const char* title_id;
+    const char* title;
+    const char* app_ver;
+    uint32_t sdk_ver;        // compiled SDK version
+    uint32_t system_ver;     // SYSTEM_VER (raw firmware version)
+    uint32_t psf_attributes; // ATTRIBUTE
 } ShadgpuHost;
 
 void shadgpu_set_host(const ShadgpuHost* host);

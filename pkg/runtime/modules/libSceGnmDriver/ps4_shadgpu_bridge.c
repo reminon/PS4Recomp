@@ -8,6 +8,8 @@
 #if defined(__ANDROID__)
 
 #include "ps4_equeue.h"
+#include "ps4_sfo.h"
+#include "ps4_kernel_sys.h"
 #include "recomp_runtime.h"
 #include "ps4_android_host.h"
 
@@ -89,6 +91,21 @@ static void start_once(void) {
         return;
     }
     static ShadgpuHost host;
+    static char title_id[64], title[256], app_ver[32];
+    Ps4SfoContext sfo = {0};
+    if (ps4_sfo_find_and_load(&sfo)) {
+        int32_t v = 0;
+        ps4_sfo_get_string(&sfo, "TITLE_ID", title_id, sizeof(title_id));
+        ps4_sfo_get_string(&sfo, "TITLE", title, sizeof(title));
+        ps4_sfo_get_string(&sfo, "APP_VER", app_ver, sizeof(app_ver));
+        if (ps4_sfo_get_int(&sfo, "SYSTEM_VER", &v)) host.system_ver = (uint32_t)v;
+        if (ps4_sfo_get_int(&sfo, "ATTRIBUTE", &v)) host.psf_attributes = (uint32_t)v;
+        ps4_sfo_free(&sfo);
+    }
+    host.title_id = title_id;
+    host.title = title;
+    host.app_ver = app_ver;
+    host.sdk_ver = ps4_compiled_sdk_version(g_ctx);
     host.protect = host_protect;
     host.usable_regions = host_usable_regions;
     host.equeue_exists = host_equeue_exists;

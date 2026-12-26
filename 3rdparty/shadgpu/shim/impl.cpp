@@ -14,6 +14,7 @@
 #include <sys/resource.h>
 
 #include "shadgpu_host.h"
+#include "common/elf_info.h"
 #include "common/path_util.h"
 #include "common/thread.h"
 #include "core/libraries/kernel/equeue.h"
@@ -171,7 +172,7 @@ s32 PS4_SYSV_ABI sceKernelIsNeoMode() {
     return 1;
 }
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
-    *ver = 0x09008001;
+    *ver = static_cast<s32>(g_host.sdk_ver);
     return 0;
 }
 } // namespace Libraries::Kernel
@@ -257,7 +258,26 @@ extern "C" void shadgpu_set_window(void* native_window, int width, int height) {
     g_window = g_window_storage.get();
 }
 
+namespace Core {
+// Friend of Common::ElfInfo: fills in the running title from the host.
+class Emulator {
+public:
+    static void SetTitle(const ShadgpuHost& h) {
+        auto& i = Common::ElfInfo::Instance();
+        i.game_serial = h.title_id ? h.title_id : "";
+        i.title = h.title ? h.title : "";
+        i.app_ver = h.app_ver ? h.app_ver : "";
+        i.raw_firmware_ver = h.system_ver;
+        i.firmware_ver = h.system_ver & 0xFFF00000;
+        i.sdk_ver = h.sdk_ver;
+        i.psf_attributes.raw = h.psf_attributes;
+        i.initialized = true;
+    }
+};
+} // namespace Core
+
 extern "C" void shadgpu_init(void) {
+    Core::Emulator::SetTitle(g_host);
     // The log back end and the assertion hooks are the translator's (compat/shim.cpp): lines go to
     // stderr. PS4_GPU_LOG picks the level (trace, debug, info, warning, error; default warning).
     Common::Log::Level level = Common::Log::Level::Warning;
