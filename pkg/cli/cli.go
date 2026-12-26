@@ -830,6 +830,11 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 			// A build without it keeps the built-in renderer.
 			shadLib := filepath.Join(filepath.Dir(filepath.Dir(gcnLib)), "shadgpu", "libshadgpu_android_arm64.a")
 			if _, err := os.Stat(shadLib); err == nil {
+				// The runtime refers to the library through weak symbols, which do not pull an
+				// archive member in by themselves.
+				for _, sym := range []string{"shadgpu_set_host", "shadgpu_set_window", "shadgpu_init", "shadgpu_resolve", "shadgpu_handle_fault"} {
+					ldflags = append(ldflags, "-Wl,-u,"+sym)
+				}
 				ldflags = append(ldflags, shadLib)
 				staticLibs = append(staticLibs, shadLib)
 			}
