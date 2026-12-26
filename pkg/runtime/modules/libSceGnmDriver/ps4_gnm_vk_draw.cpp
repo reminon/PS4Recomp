@@ -1491,6 +1491,27 @@ VkImageView SampledViewImpl(const gcn_image_binding& b, const uint32_t tsharp[8]
             }
             if (nz) guest_nz |= 1u << m;
         }
+        uint64_t span_nz = 0, span_first = ~0ull, span_last = 0;
+        {
+            const uint64_t span = std::min<uint64_t>(lay.total_size, D.g->mem_size - std::min(img.address, D.g->mem_size));
+            for (uint64_t i = 0; i + 8 <= span; i += 8) {
+                uint64_t w;
+                memcpy(&w, D.g->mem_base + img.address + i, 8);
+                if (w) {
+                    span_nz++;
+                    span_first = std::min(span_first, i);
+                    span_last = i;
+                }
+            }
+        }
+        char offs[200];
+        int on = 0;
+        offs[0] = 0;
+        for (uint32_t m = 0; m < levels && m < 12 && on < 170; ++m)
+            on += snprintf(offs + on, sizeof offs - on, " +0x%llx", (unsigned long long)lay.mips[m].offset);
+        DLOG("  probe texture 0x%llx: of its %llu bytes, %llu words are non-zero in guest memory (first at +0x%llx, last at +0x%llx); level offsets%s\n",
+             (unsigned long long)img.address, (unsigned long long)lay.total_size, (unsigned long long)span_nz,
+             span_nz ? (unsigned long long)span_first : 0ull, (unsigned long long)span_last, offs);
         DLOG("  probe texture 0x%llx %ux%u fmt %d levels %u: made at frame %llu with GPU-decoded levels 0x%x, GPU-decoded now 0x%x, "
              "guest bytes non-zero in levels 0x%x\n", (unsigned long long)img.address, img.width, img.height, (int)fmt, levels,
              (unsigned long long)t->made_frame, t->dec_mask, dec_now, guest_nz);
@@ -2116,6 +2137,12 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
                     WriteBack wb;
                     wb.guest = bd.address;
                     wb.bytes = std::min<uint64_t>({(uint64_t)bd.size, (uint64_t)kMaxBufferCopy, D.g->mem_size - bd.address});
+                    if (bd.address >= 0xb0000000ull && bd.address < 0xc0000000ull) {
+                        static int logged_wbh;
+                        if (logged_wbh++ < 60)
+                            DLOG("compute shader 0x%llx writes guest buffer 0x%llx, %u bytes\n", (unsigned long long)s->code_addr,
+                                 (unsigned long long)bd.address, bd.size);
+                    }
                     wb.host = sl.host;
                     TakeBeforeBuffer(&wb.before);
                     wb.before.assign(sl.host, sl.host + wb.bytes);
