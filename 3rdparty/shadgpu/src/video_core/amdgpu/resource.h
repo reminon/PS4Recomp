@@ -50,11 +50,11 @@ struct Buffer {
         return type == 0u;
     }
 
-    operator bool() const noexcept {
+    operator bool() const {
         return num_records != 0;
     }
 
-    bool operator==(const Buffer& other) const noexcept {
+    bool operator==(const Buffer& other) const {
         return std::memcmp(this, &other, sizeof(Buffer)) == 0;
     }
 
@@ -68,36 +68,36 @@ struct Buffer {
         return RemapSwizzle(DataFormat(data_format), dst_sel);
     }
 
-    NumberFormat GetNumberFmt() const noexcept {
+    NumberFormat GetNumberFmt() const {
         return RemapNumberFormat(NumberFormat(num_format), DataFormat(data_format));
     }
 
-    DataFormat GetDataFmt() const noexcept {
+    DataFormat GetDataFmt() const {
         return RemapDataFormat(DataFormat(data_format));
     }
 
-    NumberConversion GetNumberConversion() const noexcept {
+    NumberConversion GetNumberConversion() const {
         return MapNumberConversion(NumberFormat(num_format), DataFormat(data_format));
     }
 
-    u32 GetStride() const noexcept {
+    u32 GetStride() const {
         return stride;
     }
 
-    u32 NumDwords() const noexcept {
+    u32 NumDwords() const {
         return Common::AlignUp(GetSize(), sizeof(u32)) >> 2;
     }
 
-    u32 GetSize() const noexcept {
+    u32 GetSize() const {
         return stride == 0 ? num_records : (stride * num_records);
     }
 
-    u32 GetIndexStride() const noexcept {
+    u32 GetIndexStride() const {
         // Index stride is 2 bits, meaning 8, 16, 32, or 64.
         return 8 << index_stride;
     }
 
-    u32 GetElementSize() const noexcept {
+    u32 GetElementSize() const {
         // Element size is 2 bits, meaning 2, 4, 8, or 16.
         return 2 << element_size;
     }
@@ -205,7 +205,7 @@ struct Image {
         return base_address << 8;
     }
 
-    operator bool() const noexcept {
+    operator bool() const {
         return base_address != 0;
     }
 
@@ -223,7 +223,7 @@ struct Image {
         return pitch + 1;
     }
 
-    [[nodiscard]] u32 NumLayers() const noexcept {
+    [[nodiscard]] u32 NumLayers() const {
         // Depth is the number of layers for Array images.
         u32 slices = depth + 1;
         const auto image_type = GetType();
@@ -254,19 +254,19 @@ struct Image {
         return 1;
     }
 
-    ImageType GetType() const noexcept {
+    ImageType GetType() const {
         return static_cast<ImageType>(type);
     }
 
-    DataFormat GetDataFmt() const noexcept {
+    DataFormat GetDataFmt() const {
         return RemapDataFormat(DataFormat(data_format));
     }
 
-    NumberFormat GetNumberFmt() const noexcept {
+    NumberFormat GetNumberFmt() const {
         return RemapNumberFormat(NumberFormat(num_format), DataFormat(data_format));
     }
 
-    NumberConversion GetNumberConversion() const noexcept {
+    NumberConversion GetNumberConversion() const {
         return MapNumberConversion(NumberFormat(num_format), DataFormat(data_format));
     }
 
@@ -292,7 +292,7 @@ struct Image {
         return (((banks - 1) << 4) & base_address) >> 4;
     }
 
-    ImageType GetBaseType() const noexcept {
+    ImageType GetBaseType() const {
         const auto base_type = GetType();
         if (base_type == ImageType::Color1DArray) {
             return ImageType::Color1D;
@@ -304,8 +304,32 @@ struct Image {
         return base_type;
     }
 
-    ImageType GetViewType(const bool is_array) const noexcept {
+    // PS4Recomp: every 1D image is made and read as a 2D image of height 1 (a 2D array for a
+    // Color1DArray read as an array): the SPIR-V declares 1D images as Dim2D, and Metal cannot
+    // make a 1D texture with a block-compressed format or with mips. GCN samples a 1D image along
+    // x, so the same texels read the same way; resource_patching_pass builds the 2D coordinates
+    // from the instruction's 1D ones.
+    // For Color1DArray with > 2048 layers (e.g. God of War 4096-layer material LUT), Apple Silicon
+    // Metal rejects 2D array textures (max arrayLength is 2048). Such textures are instead mapped
+    // to a standard 2D texture with height = layers.
+    bool Is1DAs2D() const {
         const auto base_type = GetType();
+        return base_type == ImageType::Color1D || base_type == ImageType::Color1DArray;
+    }
+
+    bool Is1DArrayAs2D() const {
+        return GetType() == ImageType::Color1DArray && depth >= 2048;
+    }
+
+    ImageType GetViewType(const bool is_array) const {
+        const auto base_type = GetType();
+        if (Is1DArrayAs2D()) {
+            return ImageType::Color2D;
+        }
+        if (Is1DAs2D()) {
+            return base_type == ImageType::Color1DArray && is_array ? ImageType::Color2DArray
+                                                                    : ImageType::Color2D;
+        }
         if (base_type == ImageType::Color1DArray && !is_array) {
             return ImageType::Color1D;
         }
@@ -318,7 +342,7 @@ struct Image {
         return base_type;
     }
 
-    [[nodiscard]] u32 NumViewLevels(const bool is_array) const noexcept {
+    [[nodiscard]] u32 NumViewLevels(const bool is_array) const {
         switch (GetViewType(is_array)) {
         case ImageType::Color2DMsaa:
         case ImageType::Color2DMsaaArray:
@@ -330,7 +354,7 @@ struct Image {
         }
     }
 
-    [[nodiscard]] u32 NumViewLayers(const bool is_array) const noexcept {
+    [[nodiscard]] u32 NumViewLayers(const bool is_array) const {
         switch (GetViewType(is_array)) {
         case ImageType::Color1D:
         case ImageType::Color2D:
@@ -445,7 +469,7 @@ struct Sampler {
         BitField<62, 2, BorderColor> border_color_type;
     };
 
-    operator bool() const noexcept {
+    operator bool() const {
         return raw0 != 0 || raw1 != 0;
     }
 
@@ -454,20 +478,20 @@ struct Sampler {
                mip_filter.Value() <= MipFilter::Linear;
     }
 
-    bool operator==(const Sampler& other) const noexcept {
+    bool operator==(const Sampler& other) const {
         return std::memcmp(this, &other, sizeof(Sampler)) == 0;
     }
 
-    float LodBias() const noexcept {
+    float LodBias() const {
         return static_cast<float>(static_cast<s16>((lod_bias.Value() ^ 0x2000u) - 0x2000u)) /
                256.0f;
     }
 
-    float MinLod() const noexcept {
+    float MinLod() const {
         return static_cast<float>(min_lod.Value()) / 256.0f;
     }
 
-    float MaxLod() const noexcept {
+    float MaxLod() const {
         return static_cast<float>(max_lod.Value()) / 256.0f;
     }
 

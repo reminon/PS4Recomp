@@ -1,0 +1,225 @@
+// Implementations behind the shim headers, bridged to the PS4Recomp runtime.
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
+#include <thread>
+#include <time.h>
+#include <unistd.h>
+#include <sys/resource.h>
+
+#include "bridge/shadgpu_host.h"
+#include "common/path_util.h"
+#include "common/thread.h"
+#include "core/libraries/kernel/equeue.h"
+#include "core/libraries/kernel/process.h"
+#include "core/libraries/kernel/time.h"
+#include "core/memory.h"
+#include "video_core/renderdoc.h"
+
+static ShadgpuHost g_host{};
+extern "C" void shadgpu_set_host(const ShadgpuHost* host) {
+    g_host = *host;
+}
+
+namespace Core {
+void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms) {
+    if (g_host.protect) {
+        g_host.protect(virtual_addr, size, static_cast<int>(perms));
+    }
+}
+
+boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
+    boost::icl::interval_set<VAddr> set;
+    u64 pairs[256];
+    const int n = g_host.usable_regions ? g_host.usable_regions(pairs, 128) : 0;
+    for (int i = 0; i < n; i++) {
+        set += boost::icl::interval<VAddr>::right_open(pairs[2 * i], pairs[2 * i + 1]);
+    }
+    return set;
+}
+
+void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
+    rasterizer = rasterizer_;
+}
+
+u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
+    const auto regions = impl.GetUsableRegions();
+    const auto it = regions.find(virtual_addr);
+    if (it == regions.end()) {
+        return 0;
+    }
+    return std::min<u64>(size, it->upper() - virtual_addr);
+}
+
+void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
+    const u64 valid = ClampRangeSize(source, size);
+    std::memcpy(dest, reinterpret_cast<const void*>(source), valid);
+    if (valid < size) {
+        std::memset(dest + valid, 0, size - valid);
+    }
+}
+
+bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
+    if (ClampRangeSize(reinterpret_cast<VAddr>(address), size) != size) {
+        return false;
+    }
+    std::memcpy(address, data, size);
+    return true;
+}
+
+void MemoryManager::InvalidateMemory(VAddr, u64) {}
+} // namespace Core
+
+namespace Libraries::Kernel {
+bool EqueueInternal::AddEvent(EqueueEvent& event) {
+    std::scoped_lock lock{m_mutex};
+    m_events.push_back(std::move(event));
+    return true;
+}
+bool EqueueInternal::RemoveEvent(u64 id, s16 filter) {
+    std::scoped_lock lock{m_mutex};
+    const auto it = std::find_if(m_events.begin(), m_events.end(), [&](const EqueueEvent& e) {
+        return e.event.ident == id && static_cast<s16>(e.event.filter) == filter;
+    });
+    if (it == m_events.end()) {
+        return false;
+    }
+    m_events.erase(it);
+    return true;
+}
+bool EqueueInternal::TriggerEvent(u64 ident, s16 filter, void* trigger_data) {
+    return g_host.trigger_event &&
+           g_host.trigger_event(static_cast<int64_t>(m_handle), ident, filter, trigger_data) != 0;
+}
+
+EqueueInternal* GetEqueue(OrbisKernelEqueue eq) {
+    static std::mutex mutex;
+    static std::unordered_map<OrbisKernelEqueue, std::unique_ptr<EqueueInternal>> queues;
+    std::scoped_lock lock{mutex};
+    auto& q = queues[eq];
+    if (!q) {
+        q = std::make_unique<EqueueInternal>(eq, "guest");
+    }
+    return q.get();
+}
+
+u64 PS4_SYSV_ABI sceKernelGetEventData(const OrbisKernelEvent* ev) {
+    return ev->data;
+}
+
+u64 PS4_SYSV_ABI sceKernelGetTscFrequency() {
+    return 1'000'000'000ULL;
+}
+u64 PS4_SYSV_ABI sceKernelReadTsc() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<u64>(ts.tv_sec) * 1'000'000'000ULL + static_cast<u64>(ts.tv_nsec);
+}
+u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
+    return sceKernelReadTsc() / 1000;
+}
+s32 PS4_SYSV_ABI sceKernelIsNeoMode() {
+    return 1;
+}
+s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
+    *ver = 0x09008001;
+    return 0;
+}
+} // namespace Libraries::Kernel
+
+namespace Common {
+void SetCurrentThreadName(const char* name) {
+    pthread_setname_np(pthread_self(), name);
+}
+void SetCurrentThreadRealtime(std::chrono::nanoseconds) {}
+
+AccurateTimer::AccurateTimer(std::chrono::nanoseconds interval) : target_interval(interval) {}
+void AccurateTimer::Start() {
+    start_time = std::chrono::high_resolution_clock::now();
+}
+void AccurateTimer::End() {
+    const auto now = std::chrono::high_resolution_clock::now();
+    const auto spent = now - start_time;
+    if (spent < target_interval) {
+        const auto wait = target_interval - spent;
+        std::this_thread::sleep_for(wait);
+        total_wait += wait;
+    }
+}
+
+namespace FS {
+std::string PathToUTF8String(const std::filesystem::path& path) {
+    return path.string();
+}
+const std::filesystem::path& GetUserPath(PathType) {
+    static const std::filesystem::path dir = [] {
+        std::filesystem::path p = g_host.cache_dir ? g_host.cache_dir : "/data/local/tmp";
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+        return p;
+    }();
+    return dir;
+}
+std::string GetUserPathString(PathType type) {
+    return GetUserPath(type).string();
+}
+} // namespace FS
+} // namespace Common
+
+namespace VideoCore {
+void StartCapture() {}
+void EndCapture() {}
+u32 ConsumeGameOnlyScreenshotRequests() {
+    return 0;
+}
+u32 ConsumeWithOverlaysScreenshotRequests() {
+    return 0;
+}
+} // namespace VideoCore
+
+
+#include <memory>
+#include <string>
+#include <unordered_map>
+
+#include "core/libraries/gnmdriver/gnmdriver.h"
+#include "core/libraries/libs.h"
+#include "core/libraries/videoout/video_out.h"
+#include "sdl_window.h"
+
+namespace {
+std::unordered_map<std::string, void*>& SymbolTable() {
+    static std::unordered_map<std::string, void*> table;
+    return table;
+}
+std::unique_ptr<Frontend::WindowSDL> g_window_storage;
+} // namespace
+
+Frontend::WindowSDL* g_window = nullptr;
+
+namespace Core::Loader {
+void SymbolsResolver::AddSymbol(const char* nid, const char*, const char*, SymbolType, u64 address) {
+    SymbolTable()[nid] = reinterpret_cast<void*>(address);
+}
+} // namespace Core::Loader
+
+extern "C" void shadgpu_set_window(void* native_window, int width, int height) {
+    g_window_storage = std::make_unique<Frontend::WindowSDL>(native_window, width, height);
+    g_window = g_window_storage.get();
+}
+
+extern "C" void shadgpu_init(void) {
+    Core::Loader::SymbolsResolver sym;
+    Libraries::GnmDriver::RegisterLib(&sym);
+    Libraries::VideoOut::RegisterLib(&sym);
+}
+
+extern "C" void* shadgpu_resolve(const char* nid) {
+    const auto& table = SymbolTable();
+    const auto it = table.find(nid);
+    return it == table.end() ? nullptr : it->second;
+}

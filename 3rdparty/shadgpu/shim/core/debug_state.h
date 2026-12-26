@@ -20,6 +20,7 @@ class DebugStateImpl {
 public:
     using CsState = AmdGpu::ComputeProgram;
     bool is_using_fsr{};
+    std::pair<u32, u32> game_resolution{}, output_resolution{};
     void IncFlipFrameNum() {}
     void IncDrawCall() noexcept {}
     void IncDispatch() noexcept {}

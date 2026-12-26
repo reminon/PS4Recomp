@@ -214,16 +214,16 @@ struct ComputeProgram {
         return std::bit_cast<T>(address << 8);
     }
 
-    u32 SharedMemSize() const noexcept {
+    u32 SharedMemSize() const {
         // lds_dwords is in units of 128 dwords. We return bytes.
         return settings.lds_dwords * 128 * 4;
     }
 
-    u32 NumWorkgroups() const noexcept {
+    u32 NumWorkgroups() const {
         return dim_x * dim_y * dim_z;
     }
 
-    bool IsTgidEnabled(u32 i) const noexcept {
+    bool IsTgidEnabled(u32 i) const {
         return (settings.tgid_enable >> i) & 1;
     }
 };

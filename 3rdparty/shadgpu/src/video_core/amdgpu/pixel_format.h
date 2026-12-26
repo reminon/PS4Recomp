@@ -358,7 +358,10 @@ constexpr NumberConversion MapNumberConversion(const NumberFormat num_fmt,
         case DataFormat::Format16_16_16_16:
             return NumberConversion::Sint16ToSnormNz;
         default:
-            UNREACHABLE_MSG("data_fmt = {}", u32(data_fmt));
+            // PS4Recomp: no conversion, as for Unorm and Srgb above. A T# is any 8 dwords: a slot
+            // can hold the stale T# of an earlier draw (BC2 data as SnormNz in CUSA00785), which
+            // specializations and variant keys read on the CPU, where this used to abort.
+            return NumberConversion::None;
         }
     }
     default:
@@ -403,17 +406,17 @@ extern const std::array<s32, NUM_ENTRIES> NUM_COMPONENTS;
 extern const std::array<s32, NUM_ENTRIES> BITS_PER_BLOCK;
 extern const std::array<s32, NUM_ENTRIES> BITS_PER_ELEMENT;
 
-constexpr u32 NumComponents(DataFormat format) noexcept {
+constexpr u32 NumComponents(DataFormat format) {
     const u32 index = static_cast<u32>(format);
     return NUM_COMPONENTS[index];
 }
 
-constexpr u32 NumBitsPerBlock(DataFormat format) noexcept {
+constexpr u32 NumBitsPerBlock(DataFormat format) {
     const u32 index = static_cast<u32>(format);
     return BITS_PER_BLOCK[index];
 }
 
-constexpr u32 NumBitsPerElement(DataFormat format) noexcept {
+constexpr u32 NumBitsPerElement(DataFormat format) {
     const u32 index = static_cast<u32>(format);
     return BITS_PER_ELEMENT[index];
 }

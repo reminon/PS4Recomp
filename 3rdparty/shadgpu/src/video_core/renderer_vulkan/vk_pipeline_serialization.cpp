@@ -423,23 +423,28 @@ bool Gcn::FetchShaderData::Deserialize(Serialization::Archive& ar) {
     return true;
 }
 
+// ps4recomp: the SRT walker is a bytecode program (Shader::RunSrtProgram), not x86 machine code.
 void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer srt{ar};
 
-    srt.Write(this, sizeof(*this));
-    if (walker_func_size) {
-        srt.Write(reinterpret_cast<void*>(walker_func), walker_func_size);
+    const u32 program_size = static_cast<u32>(program.size());
+    ar.Grow(sizeof(program_size) + sizeof(flattened_bufsize_dw) + program.size() * sizeof(u32));
+    srt.Write(program_size);
+    srt.Write(flattened_bufsize_dw);
+    if (program_size) {
+        srt.Write(program.data(), program.size() * sizeof(u32));
     }
 }
 
 bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader srt{ar};
 
-    srt.Read(this, sizeof(*this));
-
-    if (walker_func_size) {
-        walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
-        ar.Advance(walker_func_size);
+    u32 program_size{};
+    srt.Read(program_size);
+    srt.Read(flattened_bufsize_dw);
+    program.resize(program_size);
+    if (program_size) {
+        srt.Read(program.data(), program.size() * sizeof(u32));
     }
 
     return true;
