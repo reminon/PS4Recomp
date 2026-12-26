@@ -85,3 +85,7 @@ overlapping image that the GPU has not drawn into as GpuDirty. P.T. fills stream
 compute shaders at offsets inside texture pools; the images that cover those addresses started at a
 different base and kept showing the previous contents. Hooks for `readv`/`preadv` and the AIO read
 path were added next to the `read`/`pread` ones.
+
+`TextureCache::ExpandImage` no longer copies the old image into the new one when the old image is
+still dirty: the new image was just filled from guest memory, and a never-refreshed old image holds
+uninitialised memory.

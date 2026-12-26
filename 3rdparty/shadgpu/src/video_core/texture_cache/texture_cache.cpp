@@ -547,7 +547,12 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
+    // An image that is still dirty was never filled from guest memory, or guest memory changed
+    // since. Its subresources are garbage or older than what was just uploaded, so copying them
+    // over the new image would replace good data with noise (streamed textures grow this way).
+    if (False(src_image.flags & ImageFlagBits::Dirty)) {
+        runtime.CopyImage(&src_image, &new_image);
+    }
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
