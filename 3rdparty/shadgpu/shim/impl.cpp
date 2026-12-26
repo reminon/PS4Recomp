@@ -1,5 +1,7 @@
 // Implementations behind the shim headers, bridged to the PS4Recomp runtime.
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -19,6 +21,7 @@
 #include "core/libraries/kernel/time.h"
 #include "core/memory.h"
 #include "core/signals.h"
+#include "common/logging/log.h"
 #include "video_core/renderdoc.h"
 
 static ShadgpuHost g_host{};
@@ -255,6 +258,16 @@ extern "C" void shadgpu_set_window(void* native_window, int width, int height) {
 }
 
 extern "C" void shadgpu_init(void) {
+    // The log back end and the assertion hooks are the translator's (compat/shim.cpp): lines go to
+    // stderr. PS4_GPU_LOG picks the level (trace, debug, info, warning, error; default warning).
+    Common::Log::Level level = Common::Log::Level::Warning;
+    if (const char* v = std::getenv("PS4_GPU_LOG")) {
+        if (!std::strcmp(v, "trace")) level = Common::Log::Level::Trace;
+        else if (!std::strcmp(v, "debug")) level = Common::Log::Level::Debug;
+        else if (!std::strcmp(v, "info")) level = Common::Log::Level::Info;
+        else if (!std::strcmp(v, "error")) level = Common::Log::Level::Error;
+    }
+    Common::Log::g_class_levels.fill(level);
     Core::Loader::SymbolsResolver sym;
     Libraries::GnmDriver::RegisterLib(&sym);
     Libraries::VideoOut::RegisterLib(&sym);
