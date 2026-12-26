@@ -93,3 +93,7 @@ uninitialised memory.
 Image sample instructions with a runtime (register) texel offset are no longer dropped; see
 `docs/gcn-recompiler-custom-patches.md`. P.T. logged `Runtime offset provided to unsupported image
 sample instruction` once per run.
+
+`SPARTAN_CLEAR_NEW_IMAGES=1` (diagnostic, off by default): every new colour image is cleared to zero
+when it is registered, keeping its dirty flags so the normal upload still runs. Artifacts that turn
+black with it come from images that were never initialised; artifacts that stay come from shaders.

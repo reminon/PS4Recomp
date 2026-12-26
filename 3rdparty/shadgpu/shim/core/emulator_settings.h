@@ -52,6 +52,7 @@ public:
     bool IsFsrEnabled() { return false; }
     bool IsRcasEnabled() { return false; }
     s32 GetRcasAttenuation() { return 250; }
+    bool IsClearNewImages() { static const auto value = Flag("SPARTAN_CLEAR_NEW_IMAGES", false); return value; }
     bool IsCopyGpuBuffers() { static const auto value = Flag("SPARTAN_COPY_GPU_BUFFERS", false); return value; }
     bool IsDirectMemoryAccessEnabled() { static const auto value = Flag("SPARTAN_DIRECT_MEMORY_ACCESS", false); return value; }
     bool IsDumpShaders() { static const auto value = Flag("SPARTAN_DUMP_SHADERS", false); return value; }

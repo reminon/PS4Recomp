@@ -918,6 +918,17 @@ void TextureCache::RegisterImage(ImageId image_id) {
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
     image_lru_cache.Insert(image, gc_tick);
     const auto& info = image.info;
+    if (EmulatorSettings.IsClearNewImages() && image.GetImage() && !info.props.is_depth &&
+        info.num_samples == 1 &&
+        (image.backing->image.image_ci.usage & vk::ImageUsageFlagBits::eTransferDst)) {
+        // Diagnostic: a new image starts with undefined contents (noise on Adreno). Clearing it
+        // shows which artifacts come from never-initialised images. The flags are kept so the
+        // normal upload still happens.
+        const auto saved_flags = image.flags;
+        runtime.ClearImage(&image, SubresourceRange{.base = {}, .extent = info.resources},
+                           vk::ClearValue{.color = vk::ClearColorValue{}});
+        image.flags = saved_flags;
+    }
     ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
     ForEachPage(info.guest_address, info.guest_size, [this, image_id, info](u64 page) {
         page_table[page].entries.emplace_back(BucketEntry{
