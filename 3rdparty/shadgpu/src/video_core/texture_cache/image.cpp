@@ -232,6 +232,21 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
 
+    // A guest view can name more mips or layers than the image owns. Vulkan only accepts ranges
+    // inside the image, so the request is limited to what exists.
+    if (subres_range) {
+        const u32 max_levels = info.resources.levels;
+        const u32 max_layers = info.resources.layers;
+        const u32 base_level = std::min<u32>(subres_range->base.level, max_levels);
+        const u32 base_layer = std::min<u32>(subres_range->base.layer, max_layers);
+        subres_range->base.level = static_cast<u16>(base_level);
+        subres_range->base.layer = static_cast<u16>(base_layer);
+        subres_range->extent.levels =
+            static_cast<u16>(std::min<u32>(subres_range->extent.levels, max_levels - base_level));
+        subres_range->extent.layers =
+            static_cast<u16>(std::min<u32>(subres_range->extent.layers, max_layers - base_layer));
+    }
+
     const bool needs_partial_transition =
         subres_range &&
         (subres_range->base != SubresourceBase{} || subres_range->extent != info.resources);

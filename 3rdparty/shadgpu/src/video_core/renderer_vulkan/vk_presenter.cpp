@@ -1018,6 +1018,60 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             }
         }
 
+        // PS4_GPU_PRESENT_TEST=3 stamps a known pattern (colour bars, 1 px stripes, gradients) over
+        // the presented frame with a plain buffer to image copy. If the pattern is clean while the
+        // frame around it is not, the frame is bad; if both are bad, the swapchain is read with a
+        // different memory layout than it is written with.
+        {
+            static const bool pattern_test = [] {
+                const char* v = std::getenv("PS4_GPU_PRESENT_TEST");
+                return v && v[0] == '3';
+            }();
+            constexpr u32 pw = 256;
+            constexpr u32 ph = 256;
+            if (pattern_test && extent.width >= pw + 64 && extent.height >= ph + 64) {
+                static std::optional<VideoCore::Buffer> pattern;
+                if (!pattern) {
+                    pattern.emplace(instance, 0, u64{pw} * ph * 4,
+                                    VideoCore::MemoryType::HostUncached);
+                    static constexpr u8 bars[8][3] = {{255, 0, 0},   {0, 255, 0},     {0, 0, 255},
+                                                      {255, 255, 255}, {255, 255, 0}, {0, 255, 255},
+                                                      {255, 0, 255}, {128, 128, 128}};
+                    u8* dst = pattern->mapped_data.data();
+                    for (u32 y = 0; y < ph; ++y) {
+                        for (u32 x = 0; x < pw; ++x) {
+                            const u8* c = bars[x / 32];
+                            u32 r = c[0], g = c[1], b = c[2];
+                            if (y >= 128 && y < 192) {
+                                const u32 on = (x + y) & 1 ? 255 : 0;
+                                r = g = b = on;
+                            } else if (y >= 192) {
+                                const u32 k = (x % 32) * 8;
+                                r = r * k / 255;
+                                g = g * k / 255;
+                                b = b * k / 255;
+                            }
+                            u8* px = dst + (u64{y} * pw + x) * 4;
+                            px[0] = static_cast<u8>(r);
+                            px[1] = static_cast<u8>(g);
+                            px[2] = static_cast<u8>(b);
+                            px[3] = 255;
+                        }
+                    }
+                }
+                const vk::BufferImageCopy region{
+                    .bufferOffset = 0,
+                    .bufferRowLength = pw,
+                    .bufferImageHeight = ph,
+                    .imageSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .imageOffset{64, 64, 0},
+                    .imageExtent{pw, ph, 1},
+                };
+                cmdbuf.copyBufferToImage(pattern->Handle(), swapchain_image,
+                                         vk::ImageLayout::eTransferDstOptimal, region);
+            }
+        }
+
         if (capture_with_overlays_count > 0) {
             auto& readback = pending_screenshot.emplace(
                 instance, ScreenshotKind::WithOverlays,
