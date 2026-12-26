@@ -737,6 +737,42 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
 
+    // PS4_GPU_PRESENT_TEST=2 fills the frame image with green and skips the host passes, to tell
+    // a fault in them from a fault in the blit to the swapchain.
+    static const char* const present_test_env = std::getenv("PS4_GPU_PRESENT_TEST");
+    if (present_test_env && present_test_env[0] == '2') {
+        const auto to_clear = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = frame->image,
+            .subresourceRange{frame_subresources},
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &to_clear,
+        });
+        const vk::ClearColorValue green{std::array<float, 4>{0.f, 1.f, 0.f, 1.f}};
+        cmdbuf.clearColorImage(frame->image, vk::ImageLayout::eTransferDstOptimal, green,
+                               frame_subresources);
+        const auto to_general = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = frame->image,
+            .subresourceRange{frame_subresources},
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &to_general,
+        });
+    } else {
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
 
@@ -745,6 +781,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
+    }
 
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
@@ -948,7 +985,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             SetExpectedGameSize(static_cast<s32>(extent.width), static_cast<s32>(extent.height));
             // PS4_GPU_PRESENT_TEST=1 presents a solid orange screen instead of the game, to tell
             // a swapchain or compositor fault from a fault in the frame.
-            static const bool present_test = std::getenv("PS4_GPU_PRESENT_TEST") != nullptr;
+            static const bool present_test = [] {
+                const char* v = std::getenv("PS4_GPU_PRESENT_TEST");
+                return v && v[0] == '1';
+            }();
             const vk::ClearColorValue black{present_test
                                                 ? std::array<float, 4>{1.f, 0.5f, 0.f, 1.f}
                                                 : std::array<float, 4>{0.f, 0.f, 0.f, 1.f}};
