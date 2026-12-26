@@ -22,6 +22,7 @@ fetch abseil-cpp https://github.com/abseil/abseil-cpp.git c8713ec
 fetch robin-map https://github.com/Tessil/robin-map.git 91362aa
 fetch magic_enum https://github.com/Neargye/magic_enum.git 7a60f52
 fetch xxHash https://github.com/Cyan4973/xxHash.git 2ec67ca
+fetch ext-boost https://github.com/shadps4-emu/ext-boost.git 8e3ba3063adfab810384bc84c4bb1054763ab703
 fetch half https://github.com/ROCm/half.git 1ddada225144cac0de8f6b5c0dd9acffd99a2e68
 fetch miniz https://github.com/richgel999/miniz.git 347653f
 

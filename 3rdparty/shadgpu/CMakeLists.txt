@@ -5,7 +5,7 @@
 # It uses 3rdparty/gcn-recompiler's shader recompiler and is linked next to it.
 #
 # SHADGPU_DEPS_DIR names a directory with the third-party sources it builds against:
-#   VulkanMemoryAllocator, Vulkan-Headers, robin-map, magic_enum, xxHash, miniz, abseil-cpp, half, stb
+#   ext-boost, VulkanMemoryAllocator, Vulkan-Headers, robin-map, magic_enum, xxHash, miniz, abseil-cpp, half, stb
 # (scripts/fetch-shadgpu-deps.sh creates it).
 cmake_minimum_required(VERSION 3.24)
 project(shadgpu LANGUAGES C CXX)
@@ -75,8 +75,9 @@ target_sources(shadgpu PRIVATE ${D}/miniz/miniz.c ${D}/miniz/miniz_zip.c ${D}/mi
 target_include_directories(shadgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../pkg/runtime/modules/libSceGnmDriver shim src ${SHADER_INCLUDE}
     ${GCN_DIR}/src ${GCN_DIR}/include ${GCN_DIR}/externals/sirit/include
     ${GCN_DIR}/externals/sirit/externals/SPIRV-Headers/include
-    ${GCN_DIR}/externals/boost ${GCN_DIR}/externals/magic_enum/include
+    ${D}/ext-boost ${GCN_DIR}/externals/magic_enum/include
     ${GCN_DIR}/externals/fmt/include ${D}/VulkanMemoryAllocator/include ${D}/Vulkan-Headers/include
     ${D}/robin-map/include ${D}/magic_enum/include ${D}/xxHash ${D}/miniz ${D}/abseil-cpp ${D}/stb ${D}/half/include)
 target_compile_definitions(shadgpu PUBLIC BOOST_ASIO_STANDALONE)
-target_compile_options(shadgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
+# std::jthread and std::stop_token are experimental in the NDK's libc++.
+target_compile_options(shadgpu PRIVATE -fexperimental-library -Wno-deprecated-declarations -Wno-missing-field-initializers)
