@@ -135,12 +135,8 @@ struct PageManager::Impl {
         // Iterate requested pages
         const u64 aligned_addr = page_start << PM_PAGE_BITS;
         const u64 aligned_end = page_end << PM_PAGE_BITS;
-        if (!rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
-            LOG_WARNING(Render,
-                        "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
-                        aligned_addr, aligned_end);
-            EnsurePages(aligned_addr, aligned_end);
-        }
+        // shadgpu: guest memory is mapped by the host runtime, so page state is reserved on demand.
+        EnsurePages(aligned_addr, aligned_end);
 
         for (u64 page = page_start; page != page_end; ++page) {
             PageState* state = cached_pages.find(page);
@@ -191,6 +187,7 @@ struct PageManager::Impl {
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) {
         const u64 base_page = base_addr >> PM_PAGE_BITS;
+        EnsurePages(base_addr, base_addr + (bounds.end_word + 1) * PAGES_PER_WORD * PM_PAGE_SIZE);
         const u64 page_start = bounds.start_word * PAGES_PER_WORD + bounds.start_page;
         const u64 page_end = bounds.end_word * PAGES_PER_WORD + bounds.end_page + 1;
 

@@ -21,6 +21,7 @@
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/time.h"
 #include "core/memory.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/signals.h"
 #include "common/logging/log.h"
 #include "video_core/renderdoc.h"
@@ -49,6 +50,13 @@ boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
 
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
     rasterizer = rasterizer_;
+    // The runtime, not this class, maps guest memory, so the video core is told up front that every
+    // usable guest range is GPU-visible (upstream does this per sceKernelMap* call).
+    if (rasterizer) {
+        for (const auto& range : impl.GetUsableRegions()) {
+            rasterizer->MapMemory(range.lower(), range.upper() - range.lower());
+        }
+    }
 }
 
 u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
