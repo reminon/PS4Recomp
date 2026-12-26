@@ -2174,8 +2174,8 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
                 // Debug: the storage images the compute shaders write, as the T# describes them (before one level is picked)
                 static int logged_si, logged_hi;
                 static std::unordered_set<uint64_t> seen_si;
-                const bool hi = img.address >= 0xb0000000ull && img.address < 0xc00000000ull;
-                if ((hi ? logged_hi < 100 : logged_si < 40) && seen_si.insert(img.address ^ ((uint64_t)img.num_levels << 56) ^ ((uint64_t)img.base_level << 52)).second) {
+                const bool hi = img.address >= 0xb0000000ull && img.address < 0xc0000000ull;
+                if ((hi ? logged_hi < 150 : logged_si < 20) && seen_si.insert(img.address ^ ((uint64_t)img.num_levels << 56) ^ ((uint64_t)img.base_level << 52)).second) {
                     (hi ? logged_hi : logged_si)++;
                     DLOG("compute storage image %d: 0x%llx %ux%u type %u tile %u levels %u (base %u last %u) layers %u pitch %u fmt %d, shader 0x%llx\n",
                          (int)b.spirv_binding, (unsigned long long)img.address, img.width, img.height, (unsigned)img.type, (unsigned)img.tile_mode,
