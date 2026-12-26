@@ -5,7 +5,7 @@
 # It uses 3rdparty/gcn-recompiler's shader recompiler and is linked next to it.
 #
 # SHADGPU_DEPS_DIR names a directory with the third-party sources it builds against:
-#   fmt, VulkanMemoryAllocator, Vulkan-Headers, robin-map, magic_enum, xxHash, miniz, abseil-cpp, stb
+#   VulkanMemoryAllocator, Vulkan-Headers, robin-map, magic_enum, xxHash, miniz, abseil-cpp, half, stb
 # (scripts/fetch-shadgpu-deps.sh creates it).
 cmake_minimum_required(VERSION 3.24)
 project(shadgpu LANGUAGES C CXX)
@@ -63,11 +63,20 @@ add_library(shadgpu STATIC ${VIDEO_CORE} ${COMMON} ${SHIM}
     src/core/libraries/gnmdriver/gnmdriver.cpp
     src/core/libraries/videoout/driver.cpp src/core/libraries/videoout/video_out.cpp)
 add_dependencies(shadgpu shadgpu_host_shaders)
+
+# Third-party code built into the library: abseil's hash containers, miniz (pipeline cache zip),
+# xxHash. fmt, sirit and the shader recompiler come from the gcn-recompiler archive.
+set(ABSL_PROPAGATE_CXX_STD ON)
+set(ABSL_BUILD_TESTING OFF)
+add_subdirectory(${D}/abseil-cpp ${CMAKE_CURRENT_BINARY_DIR}/abseil EXCLUDE_FROM_ALL)
+target_link_libraries(shadgpu PUBLIC absl::flat_hash_map absl::flat_hash_set absl::btree)
+target_sources(shadgpu PRIVATE ${D}/miniz/miniz.c ${D}/miniz/miniz_zip.c ${D}/miniz/miniz_tdef.c
+    ${D}/miniz/miniz_tinfl.c ${D}/xxHash/xxhash.c)
 target_include_directories(shadgpu PUBLIC . shim src ${SHADER_INCLUDE}
     ${GCN_DIR}/src ${GCN_DIR}/include ${GCN_DIR}/externals/sirit/include
     ${GCN_DIR}/externals/sirit/externals/SPIRV-Headers/include
     ${GCN_DIR}/externals/boost ${GCN_DIR}/externals/magic_enum/include
-    ${D}/fmt/include ${D}/VulkanMemoryAllocator/include ${D}/Vulkan-Headers/include
-    ${D}/robin-map/include ${D}/magic_enum/include ${D}/xxHash ${D}/miniz ${D}/abseil-cpp ${D}/stb ${D}/half_inc)
+    ${GCN_DIR}/externals/fmt/include ${D}/VulkanMemoryAllocator/include ${D}/Vulkan-Headers/include
+    ${D}/robin-map/include ${D}/magic_enum/include ${D}/xxHash ${D}/miniz ${D}/abseil-cpp ${D}/stb ${D}/half/include)
 target_compile_definitions(shadgpu PUBLIC BOOST_ASIO_STANDALONE)
 target_compile_options(shadgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
