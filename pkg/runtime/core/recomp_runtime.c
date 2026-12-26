@@ -123,6 +123,49 @@ static void crash_report_host_registers(const void *ucontext) {
 int g_guest_identity_view = 0;
 static int g_guest_memfd = -1;
 
+
+// Maps memfd [0x10000, size) at the same host addresses, in the gaps of the host's own mappings
+// (the process keeps some below the guest's range). Guest addresses inside a host mapping have no
+// identity view; they are logged. Returns 1 when every gap was mapped.
+static int map_identity_view(int memfd, size_t size) {
+  uint64_t occ[256][2];
+  int n = 0;
+  FILE *fp = fopen("/proc/self/maps", "r");
+  if (!fp) return 0;
+  char line[512];
+  while (fgets(line, sizeof line, fp) && n < 256) {
+    unsigned long long lo, hi;
+    if (sscanf(line, "%llx-%llx", &lo, &hi) != 2) continue;
+    if (lo >= size) break;
+    if (hi <= 0x10000ULL) continue;
+    occ[n][0] = lo < 0x10000ULL ? 0x10000ULL : lo;
+    occ[n][1] = hi > size ? size : hi;
+    n++;
+  }
+  fclose(fp);
+  uint64_t pos = 0x10000;
+  int ok = 1;
+  for (int i = 0; i <= n; i++) {
+    uint64_t end = i < n ? occ[i][0] : size;
+    if (end > pos) {
+      void *p = mmap((void *)(uintptr_t)pos, end - pos, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, memfd, (off_t)pos);
+      if (p != (void *)(uintptr_t)pos) {
+        fprintf(stderr, "[ps4-recomp] identity view 0x%llx-0x%llx failed: %s\n", (unsigned long long)pos,
+                (unsigned long long)end, strerror(errno));
+        if (p != MAP_FAILED) munmap(p, end - pos);
+        ok = 0;
+      }
+    }
+    if (i < n) {
+      fprintf(stderr, "[ps4-recomp] host mapping inside the guest range: 0x%llx-0x%llx (no identity view)\n",
+              (unsigned long long)occ[i][0], (unsigned long long)occ[i][1]);
+      if (occ[i][1] > pos) pos = occ[i][1];
+    }
+  }
+  return ok;
+}
+
 // Gives the pages of guest [addr, addr+len) back to the host and makes them read as zero.
 void recomp_guest_decommit(GuestContext *ctx, uint64_t addr, size_t len) {
   if (!ctx || !ctx->mem_base || addr >= ctx->mem_size || len > ctx->mem_size - addr) return;
@@ -474,16 +517,12 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     if (mem != MAP_FAILED && (uintptr_t)mem >= guest_mem_sz) {
       if (memfd >= 0) {
         // The identity view: guest address a is also host address a. Page 0 up to 0x10000 stay free.
-        void *iv = mmap((void *)0x10000, guest_mem_sz - 0x10000, PROT_READ | PROT_WRITE,
-                        MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, memfd, 0x10000);
-        if (iv == (void *)0x10000) {
+        if (map_identity_view(memfd, guest_mem_sz)) {
           g_guest_memfd = memfd;
           g_guest_identity_view = 1;
           fprintf(stderr, "[ps4-recomp] guest memory has an identity view at 0x10000 (PS4_GPU=shadgpu)\n");
         } else {
-          if (iv != MAP_FAILED) munmap(iv, guest_mem_sz - 0x10000);
-          fprintf(stderr, "[ps4-recomp] identity view of guest memory failed (%s); using private memory\n",
-                  iv == MAP_FAILED ? strerror(errno) : "wrong address");
+          fprintf(stderr, "[ps4-recomp] identity view of guest memory failed; using private memory\n");
           munmap(mem, guest_mem_sz);
           close(memfd);
           memfd = -1;
