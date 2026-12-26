@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -316,6 +317,22 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
     Vulkan::Frame* frame;
+    {
+        // ps4recomp: flip diagnostics, the first flips and then one in 300.
+        static std::atomic<u64> flips{0};
+        const u64 n = flips++;
+        if (n < 8 || n % 300 == 0) {
+            if (index == -1) {
+                LOG_WARNING(Lib_VideoOut, "flip #{}: blank frame", n);
+            } else {
+                const auto& b = port->buffer_slots[index];
+                const auto& a = port->groups[b.group_index >= 0 ? b.group_index : 0].attrib;
+                LOG_WARNING(Lib_VideoOut, "flip #{}: buffer {} addr={:#x} {}x{} pitch={} fmt={}",
+                            n, index, b.address_left, a.width, a.height, a.pitch_in_pixel,
+                            static_cast<u32>(a.pixel_format));
+            }
+        }
+    }
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
     } else {

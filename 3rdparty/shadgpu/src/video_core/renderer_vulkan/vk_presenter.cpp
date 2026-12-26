@@ -850,6 +850,18 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
 
 
+    {
+        // ps4recomp: present diagnostics, the first presents and then one in 300.
+        static u64 presents = 0;
+        const u64 n = presents++;
+        if (n < 8 || n % 300 == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "present #{}: frame {}x{} reuse={} game={} swapchain {}x{} format={}", n,
+                        frame->width, frame->height, is_reusing_frame, is_game_frame,
+                        swapchain.GetExtent().width, swapchain.GetExtent().height,
+                        vk::to_string(swapchain.GetSurfaceFormat().format));
+        }
+    }
     const vk::Image swapchain_image = swapchain.Image();
     const vk::ImageView swapchain_image_view = swapchain.ImageView();
 
