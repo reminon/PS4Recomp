@@ -4,7 +4,7 @@
 #pragma once
 
 #include "common/recursive_lock.h"
-#include "common/sx_lock.h"
+#include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -75,7 +75,6 @@ public:
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     bool IsMapped(VAddr addr, u64 size);
-    u64 MappedSize(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
     void UnmapMemory(VAddr addr, u64 size);
@@ -93,9 +92,8 @@ public:
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
         const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
         Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-        const auto [begin, end] = mapped_ranges.equal_range(range);
-        for (auto it = begin; it != end; ++it) {
-            func(*it & range);
+        for (const auto& mapped_range : (mapped_ranges & range)) {
+            func(mapped_range);
         }
     }
 
@@ -122,17 +120,13 @@ private:
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
-    void PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                         u32& num_images);
-    void BindTextures(u32 num_images);
+    void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
     void BindVertexBuffers(const GraphicsPipeline* pipeline);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
 
     void ResetBindings(bool is_compute);
-
-    void FlushPeriodically();
 
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);
@@ -150,27 +144,16 @@ private:
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
-    Common::SxLock mapped_ranges_mutex;
+    Common::SharedFirstMutex mapped_ranges_mutex;
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
-    const u32 submit_draw_interval;
-    u64 last_submit_tick{};
-    u32 draws_since_submit{};
 
     struct ImageBinding {
         VideoCore::ImageId image_id;
         VideoCore::TextureCache::ImageDesc desc;
     };
     std::array<ImageBinding, Shader::NUM_IMAGES> image_bindings;
-
-    struct StageImageWrites {
-        u32 first_image_binding;
-        u32 first_set_write;
-        u32 num_set_writes;
-    };
-    boost::container::static_vector<StageImageWrites, Shader::MaxStageTypes> stage_image_writes;
-
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     ImageBinding db_desc;
 

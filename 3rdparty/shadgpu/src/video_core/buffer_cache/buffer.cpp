@@ -127,13 +127,6 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
     }
 }
 
-vk::BufferUsageFlags SupportedUsage(const Vulkan::Instance& instance, vk::BufferUsageFlags usage) {
-    if (!instance.IsBufferDeviceAddressSupported()) {
-        usage &= ~vk::BufferUsageFlagBits::eShaderDeviceAddress;
-    }
-    return usage;
-}
-
 Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
                MemoryType mem_type_, std::string_view debug_name)
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
@@ -141,7 +134,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
 
     vk::BufferCreateInfo buffer_ci = {
         .size = size_bytes,
-        .usage = SupportedUsage(instance, AllFlags),
+        .usage = AllFlags,
         .sharingMode = vk::SharingMode::eExclusive,
     };
     VmaAllocationInfo alloc_info{};

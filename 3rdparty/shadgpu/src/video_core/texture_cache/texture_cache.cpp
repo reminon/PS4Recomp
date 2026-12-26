@@ -10,8 +10,7 @@
 #include "common/div_ceil.h"
 #include "common/hash.h"
 #include "core/emulator_settings.h"
-#include "core/kernel/kernel.h"
-#include "video_core/amdgpu/liverpool.h"
+#include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -27,28 +26,6 @@ namespace VideoCore {
 static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
-
-static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
-    static constexpr std::array<u8, Core::GUEST_PAGE_SIZE> zeros{};
-    auto* state = XXH3_createState();
-    const auto& backing_pages = Core::Memory::Instance()->GetAddressSpace().BackingPages();
-    XXH3_64bits_reset(state);
-    while (size) {
-        const u64 page = virtual_addr >> Core::GUEST_PAGE_BITS;
-        const u64 offset_in_page = virtual_addr & (Core::GUEST_PAGE_SIZE - 1);
-        const u64 hash_size = std::min<u64>(Core::GUEST_PAGE_SIZE - offset_in_page, size);
-        if (auto* entry = backing_pages.find(page); entry && *entry) {
-            XXH3_64bits_update(state, *entry + offset_in_page, hash_size);
-        } else {
-            XXH3_64bits_update(state, zeros.data(), hash_size);
-        }
-        size -= hash_size;
-        virtual_addr += hash_size;
-    }
-    const u64 hash = XXH3_64bits_digest(state);
-    XXH3_freeState(state);
-    return hash;
-}
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
@@ -96,15 +73,10 @@ TextureCache::~TextureCache() = default;
 
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
-    if (download_images.empty()) {
-        return;
-    }
     for (const ImageId image_id : download_images) {
-        DownloadImageMemory(image_id);
+        DownloadImageMemory(image_id, DownloadMemoryFlags::Sync);
     }
     download_images.clear();
-    scheduler.Finish();
-    scheduler.PopPendingOperations();
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags) {
@@ -154,20 +126,12 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
 
     tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
 
-    const auto write_data = [this, image_id, image_addr, copy_size, download, discard_buffer_cache,
-                             is_sync] {
+    const auto write_data = [this, image_addr, copy_size, download, discard_buffer_cache, is_sync] {
         download.Invalidate();
-        Image& image = slot_images[image_id];
-        {
-            std::scoped_lock lk{image.mutex};
-            MarkDirtyIfEdgesModified(image);
-            if (False(image.flags & ImageFlagBits::Dirty)) {
-                Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr),
-                                                          download.mapped, copy_size);
-                if (discard_buffer_cache) {
-                    buffer_cache.UnmarkRegionAsGpuModified(image_addr, copy_size, true);
-                }
-            }
+        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr), download.mapped,
+                                                  copy_size);
+        if (discard_buffer_cache) {
+            buffer_cache.UnmarkRegionAsGpuModified(image_addr, copy_size, true);
         }
         if (!is_sync) {
             runtime.GetStagingPool().FreeDeferred(download);
@@ -233,30 +197,26 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
-    // Mark the image at the written address, then follow images stored right after it
-    // (e.g. the chroma planes after a luma plane).
-    const VAddr end = address + max_size;
-    VAddr next = address;
-    while (next < end) {
-        VAddr next_end = 0;
-        ForEachImageWithAddress(next, [&](ImageId image_id, Image& image) {
-            if (image.info.guest_address != next) {
-                return;
-            }
-            // Ensure image is reuploaded when accessed again.
-            image.flags |= ImageFlagBits::GpuDirty;
-            next_end = std::max<VAddr>(next_end, next + image.info.guest_size);
-        });
-        next = next_end > next ? next_end : end;
-    }
+    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
+        // Only consider images that match base address.
+        // TODO: Maybe also consider subresources
+        if (image.info.guest_address != address) {
+            return;
+        }
+        // Ensure image is reuploaded when accessed again.
+        image.flags |= ImageFlagBits::GpuDirty;
+    });
 }
 
 void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
     ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
         if (image.gpu_hash == 0) {
             // Read backing pages directly, without faulting through the guest readback path.
-            image.gpu_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
+            // An unavailable baseline keeps the conservative GC behavior.
+            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
+            image.gpu_hash = XXH3_64bits(addr, image.info.guest_size);
         }
+        image.flags |= ImageFlagBits::MaybeGpuDirty;
     });
 }
 
@@ -282,7 +242,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     const bool bpp_match = requested_info.num_bits == cache_image.info.num_bits;
 
     // If an image in the cache has less slices we need to expand it
-    bool recreate = !cache_image.info.resources.Contains(requested_info.resources);
+    bool recreate = cache_image.info.resources < requested_info.resources;
 
     switch (binding) {
     case BindingType::Texture:
@@ -381,7 +341,8 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
-        const bool guest_size_only =
+        const bool pow2_padding_only =
+            image_info.props.is_pow2 != cache_image.info.props.is_pow2 &&
             image_info.tile_mode == cache_image.info.tile_mode &&
             image_info.size == cache_image.info.size &&
             image_info.pitch == cache_image.info.pitch && image_info.resources.levels == 1 &&
@@ -390,7 +351,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
-            image_info.guest_size <= cache_image.info.guest_size || guest_size_only) {
+            image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
             auto result_id = merged_image_id ? merged_image_id : cache_image_id;
             const auto& result_image = slot_images[result_id];
             const bool is_compatible =
@@ -400,7 +361,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Size and resources are greater, expand the image.
         if (image_info.type == cache_image.info.type &&
-            !cache_image.info.resources.Contains(image_info.resources)) {
+            image_info.resources > cache_image.info.resources) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -552,6 +513,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 // We have a larger image created and a separate one, representing a subres of it
                 // bound as render target. In this case we need to rebind render target.
                 if (cache_image.binding.is_target) {
+                    cache_image.binding.needs_rebind = 1u;
                     if (merged_image_id) {
                         GetImage(merged_image_id).binding.is_target = 1u;
                     }
@@ -560,19 +522,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                     return {merged_image_id, -1, -1};
                 }
 
-                // If we don't have an allocated image, we create one here
-                // Otherwise it's later created from guest memory and the GPU data is lost
-                // And reads/writes go to different images.
-                if (!merged_image_id) {
-                    merged_image_id =
-                        slot_images.Insert(instance, runtime, slot_image_views, image_info);
-                    RegisterImage(merged_image_id);
-                    RefreshImage(slot_images[merged_image_id]);
-                    TrackImage(merged_image_id);
+                // We need to have a larger, already allocated image to copy this one into
+                if (merged_image_id) {
+                    auto& merged_image = slot_images[merged_image_id];
+                    runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+                    FreeImage(cache_image_id);
                 }
-                auto& merged_image = slot_images[merged_image_id];
-                runtime.CopyMip(&cache_image, &merged_image, mip, slice);
-                FreeImage(cache_image_id);
             }
         }
     }
@@ -587,18 +542,16 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
-    // Only carry over the old contents when they hold GPU-written data that guest memory lacks.
-    // A CPU-dirty source is stale (e.g. a streamed texture rewritten in a reused pool slot);
-    // copying it would overwrite the fresh upload with old data.
-    const bool src_has_gpu_data = src_image.HasGpuValidData();
-
     RefreshImage(new_image);
+    runtime.CopyImage(&src_image, &new_image);
+
+    if (src_image.binding.is_bound || src_image.binding.is_target) {
+        src_image.binding.needs_rebind = 1u;
+    }
 
     TrackImage(new_image_id);
     new_image.flags &= ~ImageFlagBits::Dirty;
-    if (src_has_gpu_data) {
-        runtime.CopyImage(&src_image, &new_image);
-    }
+    new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
     FreeImage(image_id);
 
     return new_image_id;
@@ -615,15 +568,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     ImageId image_id{};
 
-    ImageId subrect_source{};
     // Check for a perfect match first
     for (const auto& cache_id : image_ids) {
         auto& cache_image = slot_images[cache_id];
         if (cache_image.info.guest_address != info.guest_address) {
             continue;
-        }
-        if (desc.IsSubrectTexture(cache_image.info) && cache_image.HasGpuValidData()) {
-            subrect_source = cache_id;
         }
         if (cache_image.info.guest_size != info.guest_size) {
             continue;
@@ -639,10 +588,6 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             continue;
         }
         image_id = cache_id;
-    }
-
-    if (!image_id) {
-        image_id = subrect_source;
     }
 
     // Try to resolve overlaps (if any)
@@ -669,7 +614,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (exact_fmt && info.pixel_format != image_resolved.info.pixel_format) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
-        } else if (!image_resolved.info.resources.Contains(info.resources)) {
+        } else if (image_resolved.info.resources < info.resources) {
             // The image was clearly picked up wrong.
             FreeImage(image_id);
             image_id = {};
@@ -836,8 +781,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 }
 
 void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_info) {
-    if (depth_info.stencil_addr == 0 || depth_info.stencil_addr == depth_info.guest_address ||
-        !depth_info.props.has_stencil || depth_info.stencil_size == 0) {
+    if (depth_info.stencil_addr == 0) {
         return;
     }
     ImageId stencil_id{};
@@ -892,10 +836,10 @@ void TextureCache::RefreshImage(Image& image) {
         image.cpu_hash = hash;
     }
 
-    image.gpu_hash = 0;
-
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
+    const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
+    const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
 
     SmallVector<vk::BufferImageCopy, 14> image_copies;
     for (u32 m = 0; m < num_mips; m++) {
@@ -1020,9 +964,6 @@ void TextureCache::TrackImage(ImageId image_id) {
     }
     image.track_addr = image_begin;
     image.track_addr_end = image_end;
-    MarkDirtyIfEdgesModified(image);
-    image.head_hash = 0;
-    image.tail_hash = 0;
 }
 
 void TextureCache::UntrackImage(ImageId image_id) {
@@ -1047,7 +988,6 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
     }
     const auto addr = page_manager.GetNextPageAddr(image_begin);
     const auto size = addr - image_begin;
-    image.head_hash = HashBackingMemory(image_begin, size);
     page_manager.UpdatePageWatchers(image_begin, size, PageOp::Untrack);
 
     image.track_addr = addr;
@@ -1068,7 +1008,6 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     ASSERT(image.track_addr_end != 0);
     const auto addr = page_manager.GetPageAddr(image_end);
     const auto size = image_end - addr;
-    image.tail_hash = HashBackingMemory(addr, size);
     image.track_addr_end = addr;
     if (image.track_addr == image.track_addr_end) {
         // This image spans only 2 pages and both are modified,
@@ -1077,23 +1016,6 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
         MarkAsMaybeDirty(image_id, image);
     }
     page_manager.UpdatePageWatchers(addr, size, PageOp::Untrack);
-}
-
-void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
-    const auto image_begin = image.info.guest_address;
-    const auto image_end = image.info.guest_address + image.info.guest_size;
-    if (image.head_hash != 0) {
-        const auto head_end = page_manager.GetNextPageAddr(image_begin);
-        if (HashBackingMemory(image_begin, head_end - image_begin) != image.head_hash) {
-            image.flags |= ImageFlagBits::CpuDirty;
-        }
-    }
-    if (image.tail_hash != 0) {
-        const auto tail_begin = page_manager.GetPageAddr(image_end);
-        if (HashBackingMemory(tail_begin, image_end - tail_begin) != image.tail_hash) {
-            image.flags |= ImageFlagBits::CpuDirty;
-        }
-    }
 }
 
 void TextureCache::GarbageCollectImages() {
@@ -1105,15 +1027,14 @@ void TextureCache::GarbageCollectImages() {
     }
     bool pressured = false;
     bool aggresive = false;
-    u64 memory_usage = total_used_memory;
     u64 ticks_to_destroy = 0;
     size_t num_deletions = 0;
     boost::container::small_vector<ImageId, 8> download_queue;
     boost::container::small_vector<ImageId, 8> maybe_download;
 
     const auto configure = [&](bool allow_aggressive) {
-        pressured = memory_usage >= pressure_gc_memory;
-        aggresive = allow_aggressive && memory_usage >= critical_gc_memory;
+        pressured = total_used_memory >= pressure_gc_memory;
+        aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
         ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
@@ -1122,20 +1043,16 @@ void TextureCache::GarbageCollectImages() {
         if (num_deletions == 0) {
             return true;
         }
-        if (True(image.flags & ImageFlagBits::Collected)) {
-            return false;
-        }
-        MarkDirtyIfEdgesModified(image);
         const bool download = image.HasGpuValidData();
         if (download && (!pressured || !image.CanBeDownloaded())) {
             return false;
         }
         --num_deletions;
-        memory_usage -= Common::AlignUp(image.SizeBytes(), 1024);
-        image.flags |= ImageFlagBits::Collected;
         const auto image_id = slot_images.GetSlotId(image);
         if (download) {
-            if (image.gpu_hash != 0) {
+            UntrackImage(image_id);
+            UnregisterImage(image_id);
+            if (True(image.flags & ImageFlagBits::MaybeGpuDirty)) {
                 buffer_cache.ReadMemory(image.info.guest_address, image.info.guest_size, false,
                                         true, true);
                 maybe_download.push_back(image_id);
@@ -1145,13 +1062,13 @@ void TextureCache::GarbageCollectImages() {
         } else {
             FreeImage(image_id);
         }
-        if (memory_usage < critical_gc_memory) {
+        if (total_used_memory < critical_gc_memory) {
             if (aggresive) {
                 num_deletions >>= 2;
                 aggresive = false;
                 return false;
             }
-            if (pressured && memory_usage < pressure_gc_memory) {
+            if (pressured && total_used_memory < pressure_gc_memory) {
                 num_deletions >>= 1;
                 pressured = false;
             }
@@ -1163,7 +1080,7 @@ void TextureCache::GarbageCollectImages() {
     configure(false);
     image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
 
-    if (memory_usage >= critical_gc_memory) {
+    if (total_used_memory >= critical_gc_memory) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
         image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
@@ -1176,11 +1093,12 @@ void TextureCache::GarbageCollectImages() {
 
         for (const auto& image_id : maybe_download) {
             const auto& image = slot_images[image_id];
-            const u64 hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
+            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
+            const u64 hash = XXH3_64bits(addr, image.info.guest_size);
             if (image.gpu_hash == hash) {
                 download_queue.push_back(image_id);
             } else {
-                FreeImage(image_id);
+                DeleteImage(image_id);
             }
         }
     }
@@ -1201,10 +1119,8 @@ void TextureCache::GarbageCollectImages() {
     }
 
     for (const auto& image_id : download_queue) {
-        FreeImage(image_id);
+        DeleteImage(image_id);
     }
-
-    ASSERT(memory_usage == total_used_memory);
 }
 
 void TextureCache::GarbageCollectSamplers() {
@@ -1255,6 +1171,10 @@ void TextureCache::RunGarbageCollector() {
 
 void TextureCache::TouchImage(Image& image) {
     image_lru_cache.Touch(image, gc_tick);
+
+    // Image is still valid
+    image.flags &= ~ImageFlagBits::MaybeGpuDirty;
+    image.gpu_hash = 0;
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {

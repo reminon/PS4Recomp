@@ -28,7 +28,7 @@ bool DecrementRecursiveLock(void* mutex, RecursiveLockType type) {
     auto& state = g_recursive_locks[mutex];
     ASSERT(state.type == type && state.count > 0);
     if (--state.count == 0) {
-        state.type = RecursiveLockType::None;
+        g_recursive_locks.erase(mutex);
         return true;
     }
     return false;

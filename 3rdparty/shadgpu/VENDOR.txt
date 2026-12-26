@@ -1,1 +1,1 @@
-shadPS4 e1fd963a7da6361ef5e4c51b20283dc28777360b Fri Dec 25 22:07:08 2026 +0200
+shadPS4 32021e41bc52f744c80d122e732e24e97496c98d (Oct 16 2026), the commit 3rdparty/gcn-recompiler is based on

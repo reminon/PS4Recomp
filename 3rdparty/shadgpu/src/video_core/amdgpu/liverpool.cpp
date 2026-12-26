@@ -6,13 +6,12 @@
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
-#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
-#include "core/kernel/kernel.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/driver.h"
+#include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
@@ -74,37 +73,6 @@ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkers
 Liverpool::~Liverpool() {
     process_thread.request_stop();
     process_thread.join();
-    while (!ce_submits.empty()) {
-        ce_submits.front().destroy();
-        ce_submits.pop();
-    }
-    for (auto& queue : mapped_queues) {
-        while (!queue.submits.empty()) {
-            queue.submits.front().destroy();
-            queue.submits.pop();
-        }
-    }
-}
-
-void Liverpool::ProcessCeQueue() {
-    auto& queue = mapped_queues[GfxQueueId];
-    Task::Handle task{};
-    {
-        std::scoped_lock lock{queue.m_access};
-        if (ce_submits.empty()) {
-            return;
-        }
-        task = ce_submits.front();
-    }
-    task.resume();
-    if (task.done()) {
-        task.destroy();
-        std::scoped_lock lock{queue.m_access};
-        ce_submits.pop();
-        --num_submits;
-        std::scoped_lock lock2{submit_mutex};
-        submit_cv.notify_all();
-    }
 }
 
 void Liverpool::ProcessCommands() {
@@ -142,9 +110,8 @@ void Liverpool::Process(std::stop_token stoken) {
 
         curr_qid = -1;
 
-        while ((num_submits || num_commands) && !stoken.stop_requested()) {
+        while (num_submits || num_commands) {
             ProcessCommands();
-            ProcessCeQueue();
 
             curr_qid = (curr_qid + 1) % num_mapped_queues;
 
@@ -193,19 +160,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 
         const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
         const u32 type = header->type;
-        if (type == 2) {
-            ccb = NextPacket(ccb, 1);
-            continue;
-        }
         if (type != 3) {
             // No other types of packets were spotted so far
             UNREACHABLE_MSG("Invalid PM4 type {}", type);
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
-        // Read the size before running the packet: once it signals the guest, the guest may
-        // already reuse the buffer.
-        const u32 packet_words = header->type3.NumWords() + 1;
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
         case PM4ItOpcode::Nop: {
@@ -230,8 +190,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
-            while (cblock.ce_count >= cblock.de_count &&
-                   (cblock.ce_count - cblock.de_count) >= diff) {
+            while ((cblock.de_count - cblock.ce_count) >= diff) {
                 YIELD_CE();
             }
             break;
@@ -240,25 +199,13 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
             auto task =
                 ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
-            SCOPE_EXIT {
-                task.handle.destroy();
-            };
             RESUME_CE(task);
 
             while (!task.handle.done()) {
                 YIELD_CE();
                 RESUME_CE(task);
             }
-            break;
-        }
-        case PM4ItOpcode::Rewind: {
-            if (!rasterizer) {
-                break;
-            }
-            const auto* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
-            while (!rewind->Valid()) {
-                YIELD_CE();
-            }
+            task.handle.destroy();
             break;
         }
         default:
@@ -266,16 +213,28 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                             static_cast<u32>(opcode), count);
         }
-        ccb = NextPacket(ccb, packet_words);
+        ccb = NextPacket(ccb, header->type3.NumWords() + 1);
     }
 
     FIBER_EXIT;
 }
 
-Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
+Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
 
-    auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    cblock.Reset();
+
+    // TODO: potentially, ASCs also can depend on CE and in this case the
+    // CE task should be moved into more global scope
+    Task ce_task{};
+
+    if (!ccb.empty()) {
+        // In case of CCB provided kick off CE asap to have the constant heap ready to use
+        ce_task = ProcessCeUpdate(ccb);
+        RESUME_GFX(ce_task);
+    }
+
+    const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
 
@@ -651,12 +610,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
                     break;
                 }
-
-                const bool ordered_append_enable = (cs_program.dispatch_initiator & (1 << 3));
-                if (ordered_append_enable) {
-                    const bool is_per_workgroup = (cs_program.dispatch_initiator & (1 << 4));
-                    ASSERT_MSG(!is_per_workgroup, "ORDERED_APPEND_MODE is per-workgroup");
-                }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker("gfx:{}:DispatchDirect", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->DispatchDirect(); });
@@ -865,24 +818,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-                if (indirect_buffer->chain) {
-                    // A chained buffer replaces the current one: the CP never comes back to the
-                    // rest of this buffer, which in reused segments still holds old commands.
-                    dcb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
-                    base_addr = reinterpret_cast<uintptr_t>(dcb.data());
-                    continue;
-                }
                 auto task = ProcessGraphics(
-                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
-                SCOPE_EXIT {
-                    task.handle.destroy();
-                };
+                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
                 RESUME_GFX(task);
 
                 while (!task.handle.done()) {
                     YIELD_GFX();
                     RESUME_GFX(task);
                 }
+                task.handle.destroy();
                 break;
             }
             case PM4ItOpcode::IncrementDeCounter: {
@@ -890,8 +834,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 break;
             }
             case PM4ItOpcode::WaitOnCeCounter: {
-                while (cblock.ce_count <= cblock.de_count) {
-                    YIELD_GFX();
+                while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
+                    RESUME_GFX(ce_task);
                 }
                 break;
             }
@@ -900,49 +844,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::StrmoutBufferUpdate: {
                 const auto* strmout = reinterpret_cast<const PM4CmdStrmoutBufferUpdate*>(header);
-                const u32 buf_idx = strmout->buffer_select.Value();
-                LOG_DEBUG(Render,
-                          "IT_STRMOUT_BUFFER_UPDATE buffer_select = {}, source_select = {}, "
-                          "update_memory = {}",
-                          buf_idx, magic_enum::enum_name(strmout->source_select.Value()),
-                          strmout->update_memory.Value());
-                u32 offset = vgt_strmout_buffer_filled_size[buf_idx];
-                switch (strmout->source_select.Value()) {
-                case SourceSelect::BufferOffset:
-                    offset = strmout->buffer_offset;
-                    break;
-                case SourceSelect::VgtStrmoutBufferFilledSize:
-                    offset = vgt_strmout_buffer_filled_size[buf_idx];
-                    break;
-                case SourceSelect::SrcAddress: {
-                    const VAddr src_addr = strmout->SrcAddress<VAddr>();
-                    auto* memory = Core::Memory::Instance();
-                    if (src_addr && memory && memory->IsValidMapping(src_addr, sizeof(offset))) {
-                        std::memcpy(&offset, reinterpret_cast<const void*>(src_addr),
-                                    sizeof(offset));
-                    }
-                    break;
-                }
-                case SourceSelect::None:
-                    break;
-                }
-                if (strmout->source_select.Value() != SourceSelect::None) {
-                    vgt_strmout_buffer_filled_size[buf_idx] = offset;
-                }
-                if (strmout->update_memory.Value()) {
-                    const VAddr dst_addr = strmout->DstAddress<VAddr>();
-                    auto* memory = Core::Memory::Instance();
-                    if (dst_addr && memory && memory->IsValidMapping(dst_addr, sizeof(offset))) {
-                        std::memcpy(reinterpret_cast<void*>(dst_addr),
-                                    &vgt_strmout_buffer_filled_size[buf_idx], sizeof(offset));
-                    }
-                }
-                regs.cp_strmout_cntl.offset_update_done = 1;
+                LOG_WARNING(Render_Vulkan,
+                            "Unimplemented IT_STRMOUT_BUFFER_UPDATE, update_memory = {}, "
+                            "source_select = {}, buffer_select = {}",
+                            strmout->update_memory.Value(),
+                            magic_enum::enum_name(strmout->source_select.Value()),
+                            strmout->buffer_select.Value());
                 break;
             }
             case PM4ItOpcode::GetLodStats: {
-                const auto* get_lod = reinterpret_cast<const PM4CmdGetLodStats*>(header);
-                HandleGetLodStats(get_lod);
+                LOG_WARNING(Render_Vulkan, "Unimplemented IT_GET_LOD_STATS");
                 break;
             }
             case PM4ItOpcode::CondExec: {
@@ -962,11 +873,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                                 static_cast<u32>(opcode), count);
             }
-            // The size read before running the packet: a flip or an EOP interrupt lets the guest
-            // reuse this buffer while we are still on it, so the header may be gone by now.
-            dcb = NextPacket(dcb, count + 1);
+            dcb = NextPacket(dcb, header->type3.NumWords() + 1);
             break;
         }
+    }
+
+    if (ce_task.handle) {
+        while (!ce_task.handle.done()) {
+            RESUME_GFX(ce_task);
+        }
+        ce_task.handle.destroy();
     }
 
     FIBER_EXIT;
@@ -1037,26 +953,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            if constexpr (is_indirect) {
-                if (indirect_buffer->chain) {
-                    // As for graphics, a chained buffer replaces the current one.
-                    acb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
-                    base_addr = reinterpret_cast<VAddr>(acb.data());
-                    acb_size = acb.size_bytes();
-                    continue;
-                }
-            }
             auto task = ProcessCompute<true>(
                 {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
-            SCOPE_EXIT {
-                task.handle.destroy();
-            };
             RESUME_ASC(task, vqid);
 
             while (!task.handle.done()) {
                 YIELD_ASC(vqid);
                 RESUME_ASC(task, vqid);
             }
+            task.handle.destroy();
             break;
         }
         case PM4ItOpcode::DmaData: {
@@ -1237,11 +1142,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
             break;
         }
-        case PM4ItOpcode::GetLodStats: {
-            const auto* get_lod = reinterpret_cast<const PM4CmdGetLodStats*>(header);
-            HandleGetLodStats(get_lod);
-            break;
-        }
         default:
             UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                             static_cast<u32>(opcode), header->type3.NumWords());
@@ -1256,11 +1156,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     }
 
     FIBER_EXIT;
-}
-
-void Liverpool::HandleGetLodStats(const PM4CmdGetLodStats* get_lod) {
-    LOG_DEBUG(Render, "IT_GET_LOD_STATS: buffer = {:#x}, offset = {:#x}", get_lod->Address(),
-              get_lod->DataOffset());
 }
 
 Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
@@ -1303,17 +1198,15 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
-    auto task = ProcessGraphics(dcb);
+    auto task = ProcessGraphics(dcb, ccb);
     {
-        std::scoped_lock lock{submit_mutex, queue.m_access};
-        if (!ccb.empty()) {
-            ce_submits.emplace(ProcessCeUpdate(ccb).handle);
-            ++num_submits;
-        }
+        std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);
-        ++num_submits;
-        submit_cv.notify_one();
     }
+
+    std::scoped_lock lk{submit_mutex};
+    ++num_submits;
+    submit_cv.notify_one();
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
