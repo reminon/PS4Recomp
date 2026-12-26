@@ -2170,6 +2170,19 @@ bool BindStage(Shader* s, const uint32_t ud[16], const uint32_t* regs, StageOut*
                 NoteSkip(kSkipStorage, "storage image: no valid T#", s->code_addr);
                 return false;
             }
+            {
+                // Debug: the storage images the compute shaders write, as the T# describes them (before one level is picked)
+                static int logged_si, logged_hi;
+                static std::unordered_set<uint64_t> seen_si;
+                const bool hi = img.address >= 0xb0000000ull && img.address < 0xc00000000ull;
+                if ((hi ? logged_hi < 100 : logged_si < 40) && seen_si.insert(img.address ^ ((uint64_t)img.num_levels << 56) ^ ((uint64_t)img.base_level << 52)).second) {
+                    (hi ? logged_hi : logged_si)++;
+                    DLOG("compute storage image %d: 0x%llx %ux%u type %u tile %u levels %u (base %u last %u) layers %u pitch %u fmt %d, shader 0x%llx\n",
+                         (int)b.spirv_binding, (unsigned long long)img.address, img.width, img.height, (unsigned)img.type, (unsigned)img.tile_mode,
+                         img.num_levels, img.base_level, img.last_level, img.num_layers, img.pitch,
+                         (int)VkFromMtlPixelFormat(img.pixel.mtl_format), (unsigned long long)s->code_addr);
+                }
+            }
             ps4gnm::SelectMipLevel(&img);
             using IT = ps4gnm::ImageType;
             const bool vol = img.type == IT::Color3D;
