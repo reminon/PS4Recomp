@@ -29,7 +29,7 @@ fi
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(cd "$1" && pwd)"
 label="${2:-$(basename "$out")}"
-id_part() { printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_' | sed 's/^[0-9_]*//'; }
+id_part() { printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_' | sed 's/^[0-9_]*//; s/_*$//'; }
 name_part="$(id_part "$label")"
 [ -n "$name_part" ] || name_part="game"
 app_id="org.ps4recomp.$name_part"
@@ -71,6 +71,20 @@ echo "SDK $sdk, build-tools $(basename "$bt"), application id $app_id, label $la
 work="$out/apk-build"
 rm -rf "$work"
 mkdir -p "$work/classes" "$work/dex"
+
+# ---- Launcher icons: assets/android-icons/<application id>/res is selected by the game title.
+# PS4_ANDROID_ICON_RES can name another res directory for a game whose assets are not in the repo.
+icon_res="${PS4_ANDROID_ICON_RES:-$repo/assets/android-icons/$name_part/res}"
+link_res=()
+icon_attrs=""
+if [ -d "$icon_res" ]; then
+    "$bt/aapt2" compile --dir "$icon_res" -o "$work/icon-res.zip"
+    link_res+=("$work/icon-res.zip")
+    icon_attrs='android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"'
+    echo "launcher icons $icon_res"
+else
+    echo "no custom launcher icons at $icon_res; using the system default"
+fi
 
 # ---- Java: the dialog layer -> classes.dex
 mkdir -p "$work/gen/ps4recomp"
@@ -128,6 +142,7 @@ cat > "$work/AndroidManifest.xml" <<MANIFEST
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <application
+        $icon_attrs
         android:label="$xml_label"
         android:hasCode="true"
         android:extractNativeLibs="$extract_libs"
@@ -155,7 +170,7 @@ MANIFEST
 # ---- The APK: manifest (aapt2), then the dex and the library. The library is stored, not
 # compressed, and 16 KiB aligned (zipalign -P 16), so the system maps it from the APK.
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" --manifest "$work/AndroidManifest.xml" \
-    --min-sdk-version 33 --target-sdk-version 33 --version-code 1 --version-name 1.0
+    --min-sdk-version 33 --target-sdk-version 33 --version-code 1 --version-name 1.0 "${link_res[@]}"
 # The libraries go into the APK stripped: a build kept with its symbols (PS4_KEEP_SYMBOLS=1, for the
 # profiler's symbolizer) carries a symbol table for every recompiled function, and the libraries are
 # stored uncompressed. The unstripped originals stay in the out directories.
